@@ -1,0 +1,14 @@
+*.pt
+*.mp4
+*.avi
+logs/
+results/
+third_party/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.vscode/

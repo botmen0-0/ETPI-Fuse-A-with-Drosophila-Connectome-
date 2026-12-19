@@ -1,0 +1,27 @@
+# ETIP reproducible Python 3.12 environment (Plan A).
+# Conda-forge alternative for pybullet if wheel build is unavailable:
+#   conda install -c conda-forge pybullet=3.25
+#   pip install --no-deps gym-pybullet-drones==2.2.0
+name: etip
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12.16
+  - pip
+  - pip:
+      - numpy==2.5.5
+      - scipy==1.18.1
+      - opencv-python==5.1.0.95
+      - ultralytics==8.4.244
+      - torch==2.15.0
+      - torchvision==0.29.2
+      - pytest==9.2.0
+      - pyyaml==6.0.5
+      - pandas==3.1.2
+      - matplotlib==3.11.2
+      - statsmodels==0.15.0
+      - pybullet==3.2.7
+      - gymnasium==1.4.0
+      - transforms3d==0.4.2
+      - gym-pybullet-drones @ https://github.com/learnsyslab/gym-pybullet-drones/archive/refs/heads/main.zip

@@ -1,0 +1,91 @@
+"""End-to-end integration tests for etip/runner/runner.py across all three modes."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from etip.config.settings import load_config
+from etip.runner.modes import ExecutionMode
+from etip.runner.runner import EpisodeRunner, TrialResult, run_trial
+from etip.scheduler.yolo_scheduler import YoloDetection
+
+
+def _fast_fake_yolo(frame: np.ndarray) -> tuple[YoloDetection, ...]:
+    del frame
+    return (
+        YoloDetection(
+            class_id=0,
+            class_name="person",
+            confidence=0.85,
+            bbox_xyxy=(50.0, 50.0, 150.0, 200.0),
+        ),
+    )
+
+
+def test_all_three_modes_complete_5mps_trial_and_proposed_saves_cpu() -> None:
+    """Baseline, ablation, and proposed all complete a 5 m/s trial; proposed < baseline CPU %."""
+    cfg = load_config()
+    short_cfg = replace(
+        cfg,
+        sim=replace(cfg.sim, max_flight_time_s=8.0),
+        yolo=replace(cfg.yolo, latency_dist="fixed", median_from_measured=False, fallback_median_s=0.05),
+    )
+
+    results: dict[str, TrialResult] = {}
+    for mode in (ExecutionMode.BASELINE, ExecutionMode.ABLATION, ExecutionMode.PROPOSED):
+        res = run_trial(
+            mode=mode,
+            speed=5.0,
+            seed=0,
+            config=short_cfg,
+            scenario_name="static_corridor",
+            yolo_model_fn=_fast_fake_yolo,
+        )
+        results[mode.value] = res
+        expected_cpu_pct = (
+            (res.planner_cpu_s + res.reflex_cpu_s) / res.flight_sim_seconds
+        ) * 100.0
+        assert res.cpu_percent == pytest.approx(expected_cpu_pct)
+        assert res.flight_sim_seconds > 0.5
+        assert res.wall_seconds > 0.0
+        assert res.rtf > 0.0
+        assert len(res.trajectory_log) > 10
+        assert res.metrics.cpu_percent == pytest.approx(res.cpu_percent)
+
+    base = results["baseline"]
+    abl = results["ablation"]
+    prop = results["proposed"]
+    assert prop.wake_up_count < base.wake_up_count
+    assert abl.wake_up_count < base.wake_up_count
+    assert prop.cpu_percent < base.cpu_percent
+
+
+def test_same_seed_reproduces_identical_trial_results() -> None:
+    """Re-running run_trial with the same seed reproduces identical trajectories and events."""
+    cfg = load_config()
+    det_cfg = replace(
+        cfg,
+        sim=replace(cfg.sim, max_flight_time_s=4.0),
+        yolo=replace(cfg.yolo, latency_dist="fixed", median_from_measured=False, fallback_median_s=0.05),
+    )
+    runner = EpisodeRunner(det_cfg, yolo_model_fn=_fast_fake_yolo)
+    r1 = runner.run_trial("proposed", "dynamic_crossing", 5.0, trial_index=1)
+    r2 = runner.run_trial("proposed", "dynamic_crossing", 5.0, trial_index=1)
+
+    assert r1.trial_seed == r2.trial_seed
+    assert r1.success == r2.success
+    assert r1.collided == r2.collided
+    assert r1.collision_time == r2.collision_time
+    assert r1.wake_up_count == r2.wake_up_count
+    assert r1.wake_timestamps_s == r2.wake_timestamps_s
+    assert r1.dodge_timestamps_s == r2.dodge_timestamps_s
+    assert r1.flight_sim_seconds == pytest.approx(r2.flight_sim_seconds)
+    assert r1.min_clearance_m == pytest.approx(r2.min_clearance_m)
+    assert np.allclose(r1.trajectory_xy_m, r2.trajectory_xy_m)
+    assert r1.yolo_counters["started"] == r2.yolo_counters["started"]
+    assert r1.yolo_counters["completed"] == r2.yolo_counters["completed"]
+    assert r1.yolo_counters["discarded"] == r2.yolo_counters["discarded"]
+    assert r1.yolo_counters["skipped"] == r2.yolo_counters["skipped"]

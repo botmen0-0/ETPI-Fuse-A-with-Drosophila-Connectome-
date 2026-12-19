@@ -1,0 +1,136 @@
+# ETIP default simulation and navigation configuration.
+# Every tunable parameter lives here; never hardcode constants in source code.
+
+sim:
+  physics_hz: 240
+  ctrl_hz: 48
+  forward_cam_every_n_steps: 2  # 240 Hz / 2 = 120 Hz grayscale looming stream
+  forward_cam_width: 96         # Allowed range: 64..128
+  forward_cam_height: 72        # Allowed range: 48..96
+  forward_cam_fov_deg: 90.0
+  downward_cam_width: 640
+  downward_cam_height: 480
+  downward_cam_fov_deg: 60.0
+  flight_altitude_m: 1.0
+  max_flight_time_s: 30.0
+  acceptance_duration_s: 10.0
+  min_rtf: 0.50
+  gui: false
+
+drone:
+  model: "CF2X"
+  radius_m: 0.10
+  safety_margin_m: 0.25
+  max_speed_mps: 3.0
+  max_accel_mps2: 4.0
+
+tier1:
+  grid_resolution_m: 0.10
+  inflation_radius_m: 0.35
+  extra_inflation_m: 0.05       # Extra safety inflation beyond drone_radius + safety_margin
+  waypoint_spacing_m: 0.25      # Even spacing for smoothed global reference route
+  allow_diagonal: true
+
+tier2:
+  lookahead_m: 4.0              # Lookahead distance D along global A* path
+  replan_hz: 20.0               # Continuous TEB baseline frequency
+  horizon_steps: 12             # N poses along TEB (chosen so solve fits well under 50 ms)
+  dt_s: 0.15
+  dt_min_s: 0.04
+  dt_max_s: 0.80
+  max_nfev: 25
+  opt_tol: 1.0e-3
+  vertical_clearance_m: 0.35    # Altitude band +/- margin for 2D obstacle projection
+  extra_clearance_m: 0.10       # Extra clearance buffer beyond collision_threshold_m
+  weight_start: 15.0
+  weight_end: 15.0
+  weight_obstacle: 12.0
+  weight_velocity: 6.0
+  weight_accel: 4.0
+  weight_time: 0.35
+  weight_smooth: 1.20
+  weight_ref: 0.35
+  infeasible_cost_threshold: 15.0
+  goal_tolerance_m: 0.25
+  wake_distance_m: 1.50
+  min_sleep_s: 0.05
+  max_sleep_s: 2.00
+  enable_2_5d: false            # Stretch goal: (x, y) planning + z(s) profile
+
+dodge:
+  theta_on: 1.30                # Looming reflex trigger threshold (tune via scripts/tune_theta.py)
+  theta_off_ratio: 0.60         # Hysteresis release ratio relative to theta_on
+  offset_m: 0.50                # Lateral/escape dodge offset magnitude
+  t_hold_s: 0.30                # Hold duration once reflex triggers
+  t_cool_s: 0.50                # Post-dodge cooldown duration
+  escalate_ratio: 2.00          # Threshold multiplier for Tier 2 emergency wake escalation
+  hysteresis_frames: 3          # Consecutive frames below theta_off to end hold early
+  symmetry_rel_tol: 0.10        # Relative margin below which expansion is treated as symmetric
+  false_trigger_ang_rate_rps: 0.50
+  false_trigger_texture_var: 150.0
+
+tier3:
+  num_sectors: 4                # Radial sectors: left, right, up, down
+  highpass_tau_s: 0.05
+  rectify_threshold: 0.02
+  blur_kernel_size: 3           # Light Gaussian pre-blur (0 disables, odd >= 3)
+  flow_downsample: 2            # Spatial stride before DIS flow (2 -> 48x36 from 96x72)
+  pan_suppression: true         # Subtract mean background flow to suppress camera pan
+
+sense_teb:
+  fov_deg: 120.0
+  range_m: 6.0
+  rate_hz: 20.0
+  delay_s: 0.05
+  pos_sigma: 0.05
+  vel_sigma: 0.10
+
+yolo:
+  model_name: "yolov8n.pt"
+  latency_dist: "lognormal"
+  median_from_measured: true
+  fallback_median_s: 0.025
+  lognormal_sigma: 0.25
+  skip_if_sleep_lt_median: true
+  discard_on_checkpoint_wake: false
+  conf_threshold: 0.25
+  device: "cpu"
+  torch_num_threads: 1          # Fixed single-core thread count for reproducible YOLO timing
+  max_planner_load: 0.95        # Upper clamp on planner CPU fraction in contention model
+
+experiment:
+  master_seed: 42
+  n_trials: 30
+  d_sweep_n_trials: 30
+  d_sweep_values_m: [2.0, 4.0, 6.0]
+  control_n_trials: 15
+  recovery_epsilon_m: 0.15
+  recovery_window_s: 3.0
+  sensitivity_speed_mps: 5.0
+  sensitivity_range_m: 4.0
+  sensitivity_delay_s: 0.10
+  speeds_mps: [2.0, 5.0, 10.0]
+  modes: ["baseline", "ablation", "proposed"]
+  scenarios: ["static_corridor", "dynamic_crossing", "cluttered_slalom"]
+
+scenario:
+  corridor_length_m: 12.0
+  corridor_half_width_m: 2.2
+  wall_thickness_m: 0.24
+  wall_height_m: 2.0
+  pillar_half_extent_m: 0.30
+  num_pillars: 4
+  dynamic_sphere_radius_m: 0.15
+  warning_distance_m: 3.0
+  launch_t_min_s: 1.5
+  launch_t_max_s: 3.5
+  num_dynamic_threats: 2
+  num_ground_targets: 4
+  enable_2_5d_layout: false
+
+logging:
+  level: "INFO"
+  log_dir: "logs"
+  results_dir: "results"
+  console: true
+  file: true
