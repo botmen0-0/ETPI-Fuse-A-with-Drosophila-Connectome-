@@ -116,6 +116,8 @@ class Lplc2LoomingDetector:
 
     def _preprocess(self, frame: np.ndarray) -> None:
         """Ensure 2D grayscale, apply optional light blur, and update reusable buffers."""
+        if frame.size == 0:
+            raise ValueError(f"Empty frame provided to Lplc2LoomingDetector (shape={frame.shape})")
         if frame.ndim == 3:
             gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         elif frame.ndim == 2:
@@ -124,6 +126,8 @@ class Lplc2LoomingDetector:
             raise ValueError(f"Expected 2D grayscale or 3D RGB frame, got shape {frame.shape}")
 
         height, width = gray.shape
+        if height <= 0 or width <= 0:
+            raise ValueError(f"Frame dimensions must be positive, got shape {gray.shape}")
         stride = max(1, self._cfg.flow_downsample)
         if stride > 1:
             gray = np.ascontiguousarray(gray[::stride, ::stride])

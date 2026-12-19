@@ -44,6 +44,7 @@ def test_scenario_reproducibility_and_2_5d_flag() -> None:
     assert len(spec_25d.static_boxes) > len(spec_ref.static_boxes)
 
 
+@pytest.mark.slow
 def test_collision_pillar_hit_vs_clear_corridor() -> None:
     """Flying into a pillar registers a collision; flying the clear centerline does not."""
     cfg = load_config()
@@ -106,6 +107,7 @@ def test_collision_pillar_hit_vs_clear_corridor() -> None:
         assert monitor.min_distance_m >= cfg.drone.collision_threshold_m
 
 
+@pytest.mark.slow
 def test_yolo_detects_downward_ground_target() -> None:
     """YOLOv8n detects at least one COCO object on a downward camera frame over a ground target."""
     cfg = load_config()
@@ -131,6 +133,7 @@ def test_yolo_detects_downward_ground_target() -> None:
         assert boxes is not None and len(boxes) >= 1
 
 
+@pytest.mark.slow
 def test_world_true_dynamic_obstacles_returns_3d() -> None:
     """ScenarioWorld.true_dynamic_obstacles exposes full 3D position and velocity tuples."""
     cfg = load_config()
@@ -145,3 +148,48 @@ def test_world_true_dynamic_obstacles_returns_3d() -> None:
             assert pos_3d.shape == (3,)
             assert vel_3d.shape == (3,)
             assert rad > 0.0
+
+
+def test_collision_boundary_at_exactly_radius_plus_margin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Collision triggers strictly when distance < drone_radius + safety_margin."""
+    import pybullet as p
+
+    from etip.sim.collision import check_collision, compute_min_clearance
+
+    cfg = load_config()
+    threshold = cfg.drone.radius_m + cfg.drone.safety_margin_m
+    assert cfg.drone.collision_threshold_m == pytest.approx(threshold)
+
+    drone_pos = (0.0, 0.0, 1.0)
+    monkeypatch.setattr(p, "getBasePositionAndOrientation", lambda body_id, physicsClientId=0: (drone_pos, (0.0, 0.0, 0.0, 1.0)))
+
+    def _mock_closest_points(dist_to_surface: float):
+        # PyBullet getClosestPoints element [6] is surface point on B, [8] is signed separation.
+        pt = (None,) * 6 + ((dist_to_surface, 0.0, 1.0), None, dist_to_surface)
+        return lambda **kwargs: [pt]
+
+    # Exactly on threshold (distance == threshold) -> NOT collided (< is strict).
+    monkeypatch.setattr(p, "getClosestPoints", _mock_closest_points(threshold))
+    ev_exact = check_collision(client_id=0, drone_body_id=1, obstacle_ids=[10], drone_cfg=cfg.drone, sim_time_s=0.5)
+    assert ev_exact.occurred is False
+    assert ev_exact.distance_m == pytest.approx(threshold)
+
+    # Slightly below threshold -> collided.
+    monkeypatch.setattr(p, "getClosestPoints", _mock_closest_points(threshold - 1e-4))
+    ev_below = check_collision(client_id=0, drone_body_id=1, obstacle_ids=[10], drone_cfg=cfg.drone, sim_time_s=0.5)
+    assert ev_below.occurred is True
+    assert ev_below.obstacle_id == 10
+
+    # Slightly above threshold -> NOT collided.
+    monkeypatch.setattr(p, "getClosestPoints", _mock_closest_points(threshold + 1e-4))
+    ev_above = check_collision(client_id=0, drone_body_id=1, obstacle_ids=[10], drone_cfg=cfg.drone, sim_time_s=0.5)
+    assert ev_above.occurred is False
+
+    # compute_min_clearance matches exact radius + clearance math.
+    clr = compute_min_clearance(
+        drone_pos_m=np.array([0.0, 0.0, 1.0]),
+        obstacle_positions_m=np.array([[threshold + 0.20, 0.0, 1.0]]),
+        obstacle_radii_m=np.array([0.20]),
+        drone_radius_m=cfg.drone.radius_m,
+    )
+    assert clr == pytest.approx(cfg.drone.safety_margin_m)

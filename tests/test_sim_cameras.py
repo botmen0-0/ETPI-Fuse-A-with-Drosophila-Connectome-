@@ -9,6 +9,7 @@ from etip.config.settings import load_config
 from etip.sim.env import EtipSimEnv, TargetCommand
 
 
+@pytest.mark.slow
 def test_sim_env_step_clock_and_camera_ticks() -> None:
     """EtipSimEnv advances 1/240s per step, gates forward frames at 120 Hz, and tracks target."""
     cfg = load_config()

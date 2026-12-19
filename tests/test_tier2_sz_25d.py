@@ -118,6 +118,7 @@ def test_obstacle_split_arc_length_and_separate_z_timing() -> None:
     assert ceil_z <= 1.15 - cfg_25d.drone.collision_threshold_m
 
 
+@pytest.mark.slow
 def test_25d_passes_vertical_corridor_while_2d_hold_fails() -> None:
     """In PyBullet simulation, 2.5D clears under the beam & over the floor block while 2D-hold fails."""
     cfg = load_config()

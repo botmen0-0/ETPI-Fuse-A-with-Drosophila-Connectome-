@@ -25,6 +25,7 @@ def _fast_fake_yolo(frame: np.ndarray) -> tuple[YoloDetection, ...]:
     )
 
 
+@pytest.mark.slow
 def test_all_three_modes_complete_5mps_trial_and_proposed_saves_cpu() -> None:
     """Baseline, ablation, and proposed all complete a 5 m/s trial; proposed < baseline CPU %."""
     cfg = load_config()
@@ -63,6 +64,7 @@ def test_all_three_modes_complete_5mps_trial_and_proposed_saves_cpu() -> None:
     assert prop.cpu_percent < base.cpu_percent
 
 
+@pytest.mark.slow
 def test_same_seed_reproduces_identical_trial_results() -> None:
     """Re-running run_trial with the same seed reproduces identical trajectories and events."""
     cfg = load_config()
@@ -91,6 +93,7 @@ def test_same_seed_reproduces_identical_trial_results() -> None:
     assert r1.yolo_counters["skipped"] == r2.yolo_counters["skipped"]
 
 
+@pytest.mark.slow
 def test_paired_yolo_determinism_under_default_config_and_jitter() -> None:
     """Under default config, wall-clock YOLO jitter does not alter simulated YOLO counters."""
     import time as _time
@@ -132,3 +135,59 @@ def test_paired_yolo_determinism_under_default_config_and_jitter() -> None:
         abs=5e-4,
     )
     assert r_slow.yolo_counters["yolo_inference_total_s"] > r_fast.yolo_counters["yolo_inference_total_s"]
+
+
+@pytest.mark.slow
+def test_headless_3s_trial_invariants_and_paired_launch_fairness() -> None:
+    """Headless 3s trials preserve monotonic sim_time, counter consistency, and identical paired launches."""
+    from etip.runner.modes import create_navigation_mode
+    from etip.sim.scenarios import build_scenario
+    from etip.utils.seeding import derive_trial_rngs
+
+    cfg = load_config()
+    assert cfg.sim.gui is False
+    three_sec_cfg = replace(
+        cfg,
+        sim=replace(cfg.sim, gui=False, max_flight_time_s=3.0),
+        yolo=replace(cfg.yolo, latency_dist="fixed", median_from_measured=False, fallback_median_s=0.05),
+    )
+
+    # Verify paired fairness: all three modes receive identical launch schedules and sense_teb config.
+    specs_by_mode = {}
+    modes_by_name = {}
+    for mode in (ExecutionMode.BASELINE, ExecutionMode.ABLATION, ExecutionMode.PROPOSED):
+        streams = derive_trial_rngs(three_sec_cfg.experiment.master_seed, 3, 5.0)
+        spec = build_scenario("dynamic_crossing", speed_mps=5.0, seed=3, cfg=three_sec_cfg)
+        specs_by_mode[mode.value] = spec
+        modes_by_name[mode.value] = create_navigation_mode(
+            mode, three_sec_cfg, spec, streams.sensor_noise
+        )
+
+    ref_spec = specs_by_mode["baseline"]
+    for name in ("ablation", "proposed"):
+        assert len(specs_by_mode[name].dynamic_spheres) == len(ref_spec.dynamic_spheres)
+        for s_ref, s_other in zip(ref_spec.dynamic_spheres, specs_by_mode[name].dynamic_spheres):
+            assert s_other.launch_time_s == pytest.approx(s_ref.launch_time_s)
+            assert np.allclose(s_other.start_pos_m, s_ref.start_pos_m)
+            assert np.allclose(s_other.velocity_mps, s_ref.velocity_mps)
+        assert modes_by_name[name].sense_teb_config == modes_by_name["baseline"].sense_teb_config
+
+    for mode in (ExecutionMode.BASELINE, ExecutionMode.ABLATION, ExecutionMode.PROPOSED):
+        res = run_trial(
+            mode=mode,
+            speed=5.0,
+            seed=3,
+            config=three_sec_cfg,
+            scenario_name="dynamic_crossing",
+            yolo_model_fn=_fast_fake_yolo,
+        )
+        times = np.array([row[0] for row in res.trajectory_log], dtype=np.float64)
+        assert times.size >= 10
+        assert np.all(np.diff(times) > 0.0)
+        assert res.flight_sim_seconds == pytest.approx(float(times[-1]))
+        assert res.wake_up_count == len(res.wake_timestamps_s)
+        assert len(res.dodge_events) == len(res.dodge_timestamps_s)
+        started = int(res.yolo_counters["started"])
+        completed = int(res.yolo_counters["completed"])
+        discarded = int(res.yolo_counters["discarded"])
+        assert completed + discarded <= started <= completed + discarded + 1

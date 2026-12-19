@@ -153,6 +153,7 @@ def test_scheduler_best_effort_baseline_ignores_sleep_gate() -> None:
     assert r1.completed and not r1.pending
 
 
+@pytest.mark.slow
 def test_short_flight_sim_time_advances_smoothly_during_pending_yolo() -> None:
     """During a pending YOLO job, 240 Hz physics and 120 Hz Tier 3 keep advancing sim_time."""
     cfg = load_config()

@@ -160,21 +160,41 @@ class SenseTebSensor:
         """Push a ground-truth snapshot into the rolling delay history buffer."""
         if self._buffer and sim_time_s <= self._buffer[-1].sim_time_s + 1e-12:
             return
-        copied_dyn = tuple(
-            TrueObstacleState(
-                obstacle_id=obs.obstacle_id,
-                position_m=np.array(obs.position_m, dtype=np.float64, copy=True).reshape(3),
-                velocity_mps=np.array(obs.velocity_mps, dtype=np.float64, copy=True).reshape(3),
-                radius_m=float(obs.radius_m),
-                is_static=False,
+        drone_pos_arr = np.array(drone_pos_m, dtype=np.float64, copy=True).reshape(3)
+        if not np.all(np.isfinite(drone_pos_arr)) or not math.isfinite(float(drone_yaw_rad)):
+            raise ValueError(
+                f"Non-finite drone pose passed to SenseTebSensor: pos={drone_pos_arr.tolist()}, yaw={drone_yaw_rad}"
             )
-            for obs in dynamic_obstacles
-            if not obs.is_static
-        )
+        copied_list: list[TrueObstacleState] = []
+        for obs in dynamic_obstacles:
+            if obs.is_static:
+                continue
+            pos_arr = np.array(obs.position_m, dtype=np.float64, copy=True).reshape(3)
+            vel_arr = np.array(obs.velocity_mps, dtype=np.float64, copy=True).reshape(3)
+            rad = float(obs.radius_m)
+            if (
+                not np.all(np.isfinite(pos_arr))
+                or not np.all(np.isfinite(vel_arr))
+                or not math.isfinite(rad)
+            ):
+                raise ValueError(
+                    f"Non-finite sensor/obstacle data for obstacle_id={obs.obstacle_id}: "
+                    f"pos={pos_arr.tolist()}, vel={vel_arr.tolist()}, radius={rad}"
+                )
+            copied_list.append(
+                TrueObstacleState(
+                    obstacle_id=obs.obstacle_id,
+                    position_m=pos_arr,
+                    velocity_mps=vel_arr,
+                    radius_m=rad,
+                    is_static=False,
+                )
+            )
+        copied_dyn = tuple(copied_list)
         self._buffer.append(
             _BufferedSnapshot(
                 sim_time_s=float(sim_time_s),
-                drone_pos_m=np.array(drone_pos_m, dtype=np.float64, copy=True).reshape(3),
+                drone_pos_m=drone_pos_arr,
                 drone_yaw_rad=float(drone_yaw_rad),
                 dynamic_obstacles=copied_dyn,
             )

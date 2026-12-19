@@ -175,6 +175,7 @@ def test_single_initial_astar_solve_and_3d_scenario_truth() -> None:
         assert reg.call_count("planner") == 2
 
 
+@pytest.mark.slow
 def test_always_render_forward_camera_preserves_channel_separation(monkeypatch: pytest.MonkeyPatch) -> None:
     """When sim.always_render_forward_camera=True, baseline/ablation render at 120 Hz but drop frames."""
     from dataclasses import replace
