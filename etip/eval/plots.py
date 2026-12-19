@@ -477,6 +477,26 @@ def _extract_theta_pairs(
     return sorted(out, key=lambda p: p[0])
 
 
+def _extract_chosen_theta(
+    theta_points: Sequence[tuple[float, float]] | Sequence[Mapping[str, Any]] | Sequence[Any] | Path | str,
+) -> float | None:
+    """Extract ``chosen_theta_on`` metadata from ``theta_sweep.json`` or dict rows if present."""
+    if isinstance(theta_points, (str, Path)):
+        path = Path(theta_points)
+        if path.is_file() and path.suffix.lower() == ".json":
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, Mapping) and raw.get("chosen_theta_on") is not None:
+                return float(raw["chosen_theta_on"])
+            return _extract_chosen_theta(raw)
+        return None
+    if isinstance(theta_points, Mapping) and theta_points.get("chosen_theta_on") is not None:
+        return float(theta_points["chosen_theta_on"])
+    for item in theta_points:
+        if isinstance(item, Mapping) and item.get("chosen_theta_on") is not None:
+            return float(item["chosen_theta_on"])
+    return None
+
+
 def plot_false_trigger_vs_theta(
     theta_points: Sequence[tuple[float, float]] | Sequence[Mapping[str, Any]] | Sequence[Any] | Path | str,
     output_path: Path | str,
@@ -484,6 +504,7 @@ def plot_false_trigger_vs_theta(
 ) -> tuple[Path, Path]:
     """Plot control-run false-trigger rate vs. ``theta_on`` threshold."""
     pairs = _extract_theta_pairs(theta_points)
+    effective_chosen = chosen_theta if chosen_theta is not None else _extract_chosen_theta(theta_points)
     fig, ax = plt.subplots(figsize=(7.2, 4.4))
     if not pairs:
         ax.text(0.5, 0.5, "No theta_on sweep data available", ha="center", va="center")
@@ -493,13 +514,13 @@ def plot_false_trigger_vs_theta(
     thetas = [p[0] for p in pairs]
     rates = [p[1] for p in pairs]
     ax.plot(thetas, rates, marker="o", linewidth=2.0, color="#1f77b4", label="False-trigger rate")
-    if chosen_theta is not None:
+    if effective_chosen is not None:
         ax.axvline(
-            float(chosen_theta),
+            float(effective_chosen),
             color="#2ca02c",
             linestyle="--",
             linewidth=1.8,
-            label=f"Chosen theta_on = {float(chosen_theta):.2f}",
+            label=f"Chosen theta_on = {float(effective_chosen):.2f}",
         )
 
     ax.set_xlabel("Looming Threshold theta_on")

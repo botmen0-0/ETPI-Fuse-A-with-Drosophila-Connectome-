@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import matplotlib
@@ -342,6 +343,17 @@ def tune_theta_on(
 
     out_dir = output_dir if output_dir is not None else Path(cfg.logging.results_dir) / "theta_tuning"
     false_plot, threat_plot = _save_plots(rows, chosen, out_dir)
+    sweep_json = out_dir / "theta_sweep.json"
+    sweep_payload = [
+        {
+            **asdict(r),
+            "detection_rate_by_speed": {str(k): v for k, v in r.detection_rate_by_speed.items()},
+            "lead_time_by_speed_s": {str(k): v for k, v in r.lead_time_by_speed_s.items()},
+            "chosen_theta_on": chosen,
+        }
+        for r in rows
+    ]
+    sweep_json.write_text(json.dumps(sweep_payload, indent=2), encoding="utf-8")
 
     target_yaml = config_path if config_path is not None else DEFAULT_CONFIG_PATH
     if save_to_config:
@@ -364,7 +376,7 @@ def tune_theta_on(
         logger.info(line)
 
     print(f"Recommended theta_on: {chosen:.2f} (saved={save_to_config} -> {target_yaml})")
-    print(f"Saved plots: {false_plot}, {threat_plot}")
+    print(f"Saved plots: {false_plot}, {threat_plot} | Sweep JSON: {sweep_json}")
     return chosen
 
 

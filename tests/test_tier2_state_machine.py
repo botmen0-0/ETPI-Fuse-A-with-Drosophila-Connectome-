@@ -187,3 +187,69 @@ def test_sm_tier3_interrupt_defers_output_until_hold_ends_and_logs_transitions(
     assert "Tier2 transition:" in caplog.text
     assert "reason=interrupt" in caplog.text
     assert "reason=post_dodge_release" in caplog.text
+
+
+def test_sm_empty_global_route_and_empty_replan_avoid_busy_wake() -> None:
+    """Empty A* route or dead-end replan_from returning empty holds hover with bounded wakes."""
+    cfg = load_config()
+    teb = TebLocalPlanner(cfg.tier2, cfg.drone, flight_altitude_m=cfg.sim.flight_altitude_m)
+
+    # 1. Empty initial route -> stays at 1 wake before max_sleep_s, retries only after cooldown.
+    sm = IntermittentPlannerSM(cfg=cfg.tier2, teb_planner=teb, continuous_mode=False)
+    sm.reset(global_waypoints_xy_m=np.empty((0, 2)), goal_xy_m=[12.0, 0.0])
+    for idx in range(240):
+        dec = sm.step(idx / 240.0, current_xy_m=[0.0, 0.0], current_vel_xy_mps=[0.0, 0.0])
+        assert dec.command_waypoint is None
+    assert sm.wake_count == 1
+
+    # 2. Initial route hits a full wall and replan_from returns empty (0, 2) "no path".
+    full_wall = ((3.5, -3.0, 4.5, 3.0),)
+    blocked_route = np.column_stack([np.linspace(0.0, 12.0, 49), np.zeros(49)])
+    replan_calls = 0
+
+    def empty_replan(cur_xy: np.ndarray, goal_xy: np.ndarray) -> np.ndarray:
+        nonlocal replan_calls
+        del cur_xy, goal_xy
+        replan_calls += 1
+        return np.empty((0, 2), dtype=np.float64)
+
+    sm_dead = IntermittentPlannerSM(
+        cfg=cfg.tier2,
+        teb_planner=teb,
+        continuous_mode=False,
+        sense_teb_fn=lambda t, p, y: (),
+        tier1_replan_fn=empty_replan,
+        static_footprints_xy=full_wall,
+    )
+    sm_dead.reset(global_waypoints_xy_m=blocked_route, goal_xy_m=blocked_route[-1])
+    for idx in range(240):  # 1.0 s < max_sleep_s=2.0 s
+        sm_dead.step(idx / 240.0, current_xy_m=[0.0, 0.0], current_vel_xy_mps=[0.0, 0.0])
+    assert sm_dead.wake_count == 1
+    assert replan_calls == 1
+
+    # Verify PreDodgeRecord combines local ~4m band with downstream global tail beyond checkpoint.
+    sm.reset(global_waypoints_xy_m=blocked_route, goal_xy_m=blocked_route[-1])
+    sm.step(0.0, current_xy_m=[0.0, 0.0], current_vel_xy_mps=[1.5, 0.0])
+    sm.notify_tier3_interrupt(sim_time_s=0.5, post_dodge_pos_xy_m=[1.0, -0.5])
+    rec = sm.pre_dodge_records[0]
+    combined = rec.combined_reference_xy_m
+    assert rec.reference_polyline_xy_m is not None
+    assert rec.trajectory.positions_xy_m[-1, 0] <= 4.25
+    assert combined[-1, 0] == pytest.approx(12.0)
+
+    # Recovery beyond the 4m local band (e.g. x=6.5m on centerline) must yield ~0 lateral error.
+    from etip.eval.metrics import compute_path_recovery_rmse
+
+    traj_log = [
+        (0.5, 1.0, -0.5, 1.0),
+        (1.0, 5.0, -0.4, 1.0),
+        (1.5, 6.5, 0.0, 1.0),
+    ]
+    rmse = compute_path_recovery_rmse(
+        trajectory_log=traj_log,
+        pre_dodge_reference=tuple((float(p[0]), float(p[1])) for p in combined),
+        dodge_timestamps_s=(0.5,),
+        recovery_epsilon_m=0.15,
+    )
+    assert rmse is not None
+    assert rmse < 0.50

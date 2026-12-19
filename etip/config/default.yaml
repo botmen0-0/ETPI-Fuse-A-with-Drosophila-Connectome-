@@ -16,6 +16,7 @@ sim:
   acceptance_duration_s: 10.0
   min_rtf: 0.50
   gui: false
+  always_render_forward_camera: false  # Optional RTF-fairness flag to render 120 Hz forward camera across all modes
 
 drone:
   model: "CF2X"
@@ -55,7 +56,18 @@ tier2:
   wake_distance_m: 1.50
   min_sleep_s: 0.05
   max_sleep_s: 2.00
-  enable_2_5d: false            # Stretch goal: (x, y) planning + z(s) profile
+  enable_2_5d: false            # Stretch goal alias: (x, y) planning + z(s) profile
+  enable_sz_profile: false      # Master switch for 2.5D (x, y) TEB + z(s) altitude profile
+  sz_min_altitude_m: 0.40       # Minimum floor-safe altitude for z(s)
+  sz_max_altitude_m: 2.20       # Maximum ceiling altitude for z(s)
+  sz_max_vel_mps: 1.50          # Vertical velocity limit for z(s)
+  sz_max_accel_mps2: 2.50       # Vertical acceleration limit for z(s)
+  sz_weight_start: 20.0
+  sz_weight_nominal: 0.80
+  sz_weight_clearance: 60.0
+  sz_weight_vel: 18.0
+  sz_weight_accel: 16.0
+  sz_weight_smooth: 2.5
 
 dodge:
   theta_on: 1.30                # Looming reflex trigger threshold (tune via scripts/tune_theta.py)
@@ -68,6 +80,8 @@ dodge:
   symmetry_rel_tol: 0.10        # Relative margin below which expansion is treated as symmetric
   false_trigger_ang_rate_rps: 0.50
   false_trigger_texture_var: 150.0
+  min_override_altitude_m: 0.40 # Floor safety clamp (>= max(collision_threshold, sz_min_altitude))
+  pitch_roll_gate_rps: 0.65     # Body pitch/roll angular rate above which false triggers are gated (0 disables)
 
 tier3:
   num_sectors: 4                # Radial sectors: left, right, up, down
@@ -88,7 +102,7 @@ sense_teb:
 yolo:
   model_name: "yolov8n.pt"
   latency_dist: "lognormal"
-  median_from_measured: true
+  median_from_measured: false   # Keep scheduling anchor deterministic/frozen across paired runs
   fallback_median_s: 0.025
   lognormal_sigma: 0.25
   skip_if_sleep_lt_median: true
@@ -96,6 +110,7 @@ yolo:
   conf_threshold: 0.25
   device: "cpu"
   torch_num_threads: 1          # Fixed single-core thread count for reproducible YOLO timing
+  cv2_num_threads: 1            # Single-threaded OpenCV thread count for single-core CPU accounting
   max_planner_load: 0.95        # Upper clamp on planner CPU fraction in contention model
 
 experiment:

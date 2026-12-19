@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import ParamSpec, TypeVar
 
-VALID_TIMING_MODULES = frozenset({"planner", "reflex", "yolo"})
+VALID_TIMING_MODULES = frozenset({"planner", "z_profile", "reflex", "yolo"})
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -73,7 +73,7 @@ class TimingRegistry:
             }
 
     def cpu_percent(self, flight_s: float) -> float:
-        """Compute single-core planner + reflex CPU % over ``flight_s`` seconds.
+        """Compute single-core planner (+ optional 2.5D z_profile) + reflex CPU %.
 
         YOLO, physics, and rendering are excluded per benchmark specification.
         """
@@ -81,8 +81,9 @@ class TimingRegistry:
             raise ValueError(f"flight_s must be > 0, got {flight_s}")
         with self._lock:
             planner_ns = self._totals_ns["planner"]
+            z_profile_ns = self._totals_ns["z_profile"]
             reflex_ns = self._totals_ns["reflex"]
-        active_s = (planner_ns + reflex_ns) / 1_000_000_000.0
+        active_s = (planner_ns + z_profile_ns + reflex_ns) / 1_000_000_000.0
         return (active_s / flight_s) * 100.0
 
     def snapshot(self) -> dict[str, dict[str, float | int]]:
@@ -121,7 +122,7 @@ def timed(
     """Context manager measuring block execution via ``time.perf_counter_ns()``.
 
     Args:
-        module: One of ``"planner"``, ``"reflex"``, or ``"yolo"``.
+        module: One of ``"planner"``, ``"z_profile"``, ``"reflex"``, or ``"yolo"``.
         registry: Target ``TimingRegistry``; defaults to ``DEFAULT_TIMING_REGISTRY``.
     """
     target = registry if registry is not None else DEFAULT_TIMING_REGISTRY

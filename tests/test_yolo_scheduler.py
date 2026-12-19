@@ -196,3 +196,22 @@ def test_short_flight_sim_time_advances_smoothly_during_pending_yolo() -> None:
     assert forward_ticks_during_pending >= 7
     assert np.allclose(np.diff(sim_times_during_pending[:10]), 1.0 / cfg.sim.physics_hz)
     assert sched.stats(flight_sim_s=1.0)["completed"] >= 3
+
+
+def test_frozen_calibration_and_default_decoupled_anchor() -> None:
+    """Default config keeps median_s() decoupled from measurements; calibrate_median freezes anchor."""
+    cfg = load_config()
+    assert cfg.yolo.median_from_measured is False
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    lm = LatencyModel(cfg.yolo)
+    lm.record_measurement(0.999)
+    assert lm.median_s() == pytest.approx(cfg.yolo.fallback_median_s)
+    assert lm.measurements_s == (0.999,)
+
+    sched = YoloScheduler(cfg.yolo, latency_model=LatencyModel(cfg.yolo), model_fn=_fake_detector)
+    calibrated = sched.calibrate_median(frame, n_trials=2)
+    assert calibrated > 0.0
+    assert sched._latency_model.frozen_median_s == pytest.approx(calibrated)
+    sched._latency_model.record_measurement(1.234)
+    assert sched._latency_model.median_s() == pytest.approx(calibrated)

@@ -22,7 +22,13 @@ from etip.tier2.state_machine import (
     _interpolate_trajectory,
 )
 from etip.tier2.teb import TebLocalPlanner, TebTrajectory, TebWaypoint
-from etip.tier3.dodge import DodgeCommand, LoomingDodgeController
+from etip.tier2.teb_sz import (
+    Teb25DProfilePlanner,
+    VerticalObstacle,
+    attach_altitude_profile,
+    split_obstacles_25d,
+)
+from etip.tier3.dodge import DodgeCommand, FalseTriggerRecord, LoomingDodgeController
 from etip.tier3.looming import Lplc2LoomingDetector
 from etip.utils.logging_config import get_logger
 from etip.utils.timing import DEFAULT_TIMING_REGISTRY, TimingRegistry
@@ -91,6 +97,7 @@ class ModeStepOutput:
     yolo_should_run: bool
     yolo_discard_event: bool
     wake_reason: WakeReason | None
+    dodge_cmd: DodgeCommand | None = None
 
 
 class BaseNavigationMode(ABC):
@@ -133,9 +140,12 @@ class BaseNavigationMode(ABC):
             cfg.tier1,
             timing_registry=self._timing_registry,
         )
-        self._global_path: GlobalPath = self._tier1.replan_from(
-            scenario_spec.start_pos_m,
-            scenario_spec.goal_pos_m,
+        self._global_path: GlobalPath = GlobalPath(
+            waypoints_xy_m=np.empty((0, 2), dtype=np.float64),
+            raw_waypoints_xy_m=np.empty((0, 2), dtype=np.float64),
+            total_length_m=0.0,
+            success=False,
+            status="uninitialized",
         )
         self._teb = TebLocalPlanner(
             tier2_cfg=cfg.tier2,
@@ -143,6 +153,18 @@ class BaseNavigationMode(ABC):
             flight_altitude_m=cfg.sim.flight_altitude_m,
             timing_registry=self._timing_registry,
             predict_fn=predict,
+        )
+        _, deferred_vertical = split_obstacles_25d(scenario_spec.static_boxes)
+        self._vertical_obstacles: tuple[VerticalObstacle, ...] = deferred_vertical
+        self._z_planner: Teb25DProfilePlanner | None = (
+            Teb25DProfilePlanner(
+                cfg=cfg.tier2,
+                nominal_altitude_m=cfg.sim.flight_altitude_m,
+                drone_cfg=cfg.drone,
+                timing_registry=self._timing_registry,
+            )
+            if cfg.tier2.sz_enabled
+            else None
         )
 
         self._tier3_detector: Lplc2LoomingDetector | None = (
@@ -155,17 +177,25 @@ class BaseNavigationMode(ABC):
                 cfg.dodge,
                 enabled=True,
                 timing_registry=self._timing_registry,
+                min_altitude_m=max(
+                    cfg.drone.collision_threshold_m,
+                    cfg.tier2.sz_min_altitude_m,
+                    cfg.dodge.min_override_altitude_m,
+                ),
             )
             if self.flags.tier3_enabled
             else None
         )
 
         self._teb_call_count = 0
+        self._teb_solve_count = 0
+        self._wake_up_count = 0
         self._sense_teb_call_count = 0
         self._dodge_trigger_count = 0
         self._wake_timestamps_s: list[float] = []
         self._dodge_timestamps_s: list[float] = []
         self._last_dodge_active = False
+        self._last_dodge_cmd = None
 
     @property
     def sense_teb_config(self):
@@ -184,8 +214,38 @@ class BaseNavigationMode(ABC):
 
     @property
     def teb_call_count(self) -> int:
-        """Return total number of TEB local planner solves executed."""
+        """Return total number of Tier 2 wake/replan control steps executed."""
         return self._teb_call_count
+
+    @property
+    def teb_solve_count(self) -> int:
+        """Return total number of TEB solver calls (including dead-end retries)."""
+        return self._teb_solve_count
+
+    @property
+    def wake_up_count(self) -> int:
+        """Return total number of Tier 2 wake-ups (at most 1 per control step across modes)."""
+        return self._wake_up_count
+
+    @property
+    def tier3_dodge(self) -> LoomingDodgeController | None:
+        """Return the active Tier 3 dodge controller when Tier 3 is enabled."""
+        return self._tier3_dodge
+
+    @property
+    def last_dodge_cmd(self) -> DodgeCommand | None:
+        """Return the most recent Tier 3 dodge command emitted in this episode."""
+        return self._last_dodge_cmd
+
+    @property
+    def false_triggers(self) -> tuple[FalseTriggerRecord, ...]:
+        """Return recorded Tier 3 false triggers when Tier 3 is active."""
+        return self._tier3_dodge.false_triggers if self._tier3_dodge is not None else ()
+
+    @property
+    def state_machine(self) -> IntermittentPlannerSM | None:
+        """Return the Tier 2 duty-cycled state machine when used by this mode."""
+        return None
 
     @property
     def sense_teb_call_count(self) -> int:
@@ -246,8 +306,27 @@ class BaseNavigationMode(ABC):
             )
         return TargetCommand(
             position_m=np.array([wp.x_m, wp.y_m, wp.z_m], dtype=np.float64),
-            velocity_mps=np.array([wp.vx_mps, wp.vy_mps, 0.0], dtype=np.float64),
+            velocity_mps=np.array([wp.vx_mps, wp.vy_mps, wp.vz_mps], dtype=np.float64),
         )
+
+    def _apply_z_profile(
+        self,
+        traj: TebTrajectory,
+        current_z_m: float,
+        current_vz_mps: float,
+    ) -> TebTrajectory:
+        """Apply optional 2.5D z(s) altitude profiling when enabled by config."""
+        if self._z_planner is None or not traj.feasible:
+            return traj
+        z_prof = self._z_planner.compute_z_profile(
+            positions_xy_m=traj.positions_xy_m,
+            current_z_m=current_z_m,
+            target_z_m=self._cfg.sim.flight_altitude_m,
+            timestamps_s=traj.timestamps_s,
+            vertical_obstacles=self._vertical_obstacles,
+            current_vz_mps=current_vz_mps,
+        )
+        return attach_altitude_profile(traj, z_prof)
 
     @abstractmethod
     def reset(self) -> None:
@@ -291,6 +370,8 @@ class BaselineMode(BaseNavigationMode):
         """Reset continuous TEB state and delay sensor buffers."""
         self._sense_teb.reset(self._sensor_rng)
         self._teb.reset()
+        if self._z_planner is not None:
+            self._z_planner.reset()
         self._global_path = self._tier1.replan_from(
             self._spec.start_pos_m,
             self._spec.goal_pos_m,
@@ -299,10 +380,14 @@ class BaselineMode(BaseNavigationMode):
         self._active_traj = None
         self._plan_start_time_s = 0.0
         self._teb_call_count = 0
+        self._teb_solve_count = 0
+        self._wake_up_count = 0
         self._sense_teb_call_count = 0
         self._dodge_trigger_count = 0
         self._wake_timestamps_s.clear()
         self._dodge_timestamps_s.clear()
+        self._last_dodge_active = False
+        self._last_dodge_cmd = None
 
     def plan_step(
         self,
@@ -346,8 +431,9 @@ class BaselineMode(BaseNavigationMode):
                 obstacles=detections,
                 reference_waypoints_xy_m=self._global_path.waypoints_xy_m,
                 static_footprints_xy=self._spec.static_footprints_xy,
+                current_z_m=float(state.position_m[2]),
             )
-            self._teb_call_count += 1
+            self._teb_solve_count += 1
             if not traj.feasible:
                 wake_reason = WakeReason.DEAD_END
                 new_wps = self._tier1_replan(cur_xy, self._spec.goal_pos_m[0:2])
@@ -360,12 +446,19 @@ class BaselineMode(BaseNavigationMode):
                         obstacles=detections,
                         reference_waypoints_xy_m=new_wps,
                         static_footprints_xy=self._spec.static_footprints_xy,
+                        current_z_m=float(state.position_m[2]),
                     )
-                    self._teb_call_count += 1
+                    self._teb_solve_count += 1
 
-            self._active_traj = traj
+            self._active_traj = self._apply_z_profile(
+                traj,
+                current_z_m=float(state.position_m[2]),
+                current_vz_mps=float(state.velocity_mps[2]),
+            )
             self._plan_start_time_s = float(sim_time_s)
             self._last_replan_time_s = float(sim_time_s)
+            self._wake_up_count += 1
+            self._teb_call_count += 1
             self._wake_timestamps_s.append(float(sim_time_s))
             teb_ran = True
 
@@ -387,6 +480,7 @@ class BaselineMode(BaseNavigationMode):
             yolo_should_run=True,
             yolo_discard_event=False,
             wake_reason=wake_reason,
+            dodge_cmd=None,
         )
 
 
@@ -410,6 +504,7 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
         )
         self._latest_dynamic_truth: Sequence[TrueObstacleState] = ()
         self._latest_drone_pos_3d = scenario_spec.start_pos_m.copy()
+        self._latest_drone_vel_3d = np.zeros(3, dtype=np.float64)
         self._sm = IntermittentPlannerSM(
             cfg=cfg.tier2,
             teb_planner=self._teb,
@@ -417,12 +512,21 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
             sense_teb_fn=self._sm_sense_adapter,
             tier1_replan_fn=self._tier1_replan,
             static_footprints_xy=scenario_spec.static_footprints_xy,
+            z_profile_fn=self._sm_z_profile_adapter,
         )
 
     @property
     def state_machine(self) -> IntermittentPlannerSM:
         """Expose the underlying Tier 2 state machine for sleep/recovery inspection."""
         return self._sm
+
+    def _sm_z_profile_adapter(self, traj: TebTrajectory) -> TebTrajectory:
+        """Solve z(s) using the latest known 3D altitude and vertical velocity."""
+        return self._apply_z_profile(
+            traj,
+            current_z_m=float(self._latest_drone_pos_3d[2]),
+            current_vz_mps=float(self._latest_drone_vel_3d[2]),
+        )
 
     def _sm_sense_adapter(
         self,
@@ -440,6 +544,8 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
         """Reset Tier 2 SM, Tier 3 reflex (if enabled), and delay sensor."""
         self._sense_teb.reset(self._sensor_rng)
         self._teb.reset()
+        if self._z_planner is not None:
+            self._z_planner.reset()
         self._global_path = self._tier1.replan_from(
             self._spec.start_pos_m,
             self._spec.goal_pos_m,
@@ -448,17 +554,22 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
             global_waypoints_xy_m=self._global_path.waypoints_xy_m,
             goal_xy_m=self._spec.goal_pos_m[0:2],
         )
+        self._latest_dynamic_truth = ()
+        self._latest_drone_pos_3d = self._spec.start_pos_m.copy()
+        self._latest_drone_vel_3d = np.zeros(3, dtype=np.float64)
         if self._tier3_detector is not None:
             self._tier3_detector.reset()
         if self._tier3_dodge is not None:
             self._tier3_dodge.reset()
         self._teb_call_count = 0
+        self._teb_solve_count = 0
+        self._wake_up_count = 0
         self._sense_teb_call_count = 0
         self._dodge_trigger_count = 0
         self._wake_timestamps_s.clear()
         self._dodge_timestamps_s.clear()
         self._last_dodge_active = False
-        self._last_dodge_cmd: DodgeCommand | None = None
+        self._last_dodge_cmd = None
 
     def plan_step(
         self,
@@ -472,9 +583,10 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
         yaw = float(state.rpy_rad[2])
         self._latest_dynamic_truth = true_dynamic_obstacles
         self._latest_drone_pos_3d = state.position_m
+        self._latest_drone_vel_3d = state.velocity_mps
         self._sense_teb.record_truth(sim_time_s, state.position_m, yaw, true_dynamic_obstacles)
 
-        dodge_cmd: DodgeCommand | None = getattr(self, "_last_dodge_cmd", None)
+        dodge_cmd: DodgeCommand | None = self._last_dodge_cmd
         dodge_triggered = False
         yolo_discard = False
         post_dodge_xy: np.ndarray | None = None
@@ -525,10 +637,13 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
             drone_yaw_rad=yaw,
             dodge_active=dodge_active,
             post_dodge_pos_xy_m=post_dodge_xy,
+            current_z_m=float(state.position_m[2]),
         )
         sense_called = self._sense_teb_call_count > prev_sense_count
         if sm_dec.did_plan:
+            self._wake_up_count += 1
             self._teb_call_count += 1
+            self._teb_solve_count += sm_dec.teb_solves
             self._wake_timestamps_s.append(float(sim_time_s))
 
         if dodge_active and dodge_cmd is not None and dodge_cmd.override_target_m is not None:
@@ -550,6 +665,7 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
             yolo_should_run=bool(sm_dec.is_sleeping and not dodge_active),
             yolo_discard_event=yolo_discard,
             wake_reason=sm_dec.wake_reason,
+            dodge_cmd=dodge_cmd,
         )
 
 

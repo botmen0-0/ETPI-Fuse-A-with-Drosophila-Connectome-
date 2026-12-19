@@ -129,3 +129,19 @@ def test_yolo_detects_downward_ground_target() -> None:
         )
         boxes = results[0].boxes
         assert boxes is not None and len(boxes) >= 1
+
+
+def test_world_true_dynamic_obstacles_returns_3d() -> None:
+    """ScenarioWorld.true_dynamic_obstacles exposes full 3D position and velocity tuples."""
+    cfg = load_config()
+    spec = build_scenario("dynamic_crossing", 5.0, seed=0, cfg=cfg)
+    t_after_launch = max(s.launch_time_s for s in spec.dynamic_spheres) + 0.05
+    with EtipSimEnv(cfg) as env:
+        env.reset(seed=0)
+        world = spawn_scenario(env.client_id, spec)
+        obs = world.true_dynamic_obstacles(t_after_launch)
+        assert len(obs) == len(spec.dynamic_spheres)
+        for pos_3d, vel_3d, rad in obs:
+            assert pos_3d.shape == (3,)
+            assert vel_3d.shape == (3,)
+            assert rad > 0.0

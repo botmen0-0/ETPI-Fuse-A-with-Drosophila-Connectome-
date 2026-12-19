@@ -75,6 +75,7 @@ class SimConfig:
     acceptance_duration_s: float
     min_rtf: float
     gui: bool
+    always_render_forward_camera: bool = False
 
     def __post_init__(self) -> None:
         _require_positive_int("sim.physics_hz", self.physics_hz)
@@ -114,6 +115,9 @@ class SimConfig:
         _require_positive_float("sim.acceptance_duration_s", self.acceptance_duration_s)
         _require_positive_float("sim.min_rtf", self.min_rtf)
         _require_bool("sim.gui", self.gui)
+        _require_bool(
+            "sim.always_render_forward_camera", self.always_render_forward_camera
+        )
 
     @property
     def forward_cam_hz(self) -> float:
@@ -192,6 +196,22 @@ class Tier2Config:
     min_sleep_s: float
     max_sleep_s: float
     enable_2_5d: bool
+    enable_sz_profile: bool = False
+    sz_min_altitude_m: float = 0.40
+    sz_max_altitude_m: float = 2.20
+    sz_max_vel_mps: float = 1.50
+    sz_max_accel_mps2: float = 2.50
+    sz_weight_start: float = 20.0
+    sz_weight_nominal: float = 0.80
+    sz_weight_clearance: float = 60.0
+    sz_weight_vel: float = 18.0
+    sz_weight_accel: float = 16.0
+    sz_weight_smooth: float = 2.5
+
+    @property
+    def sz_enabled(self) -> bool:
+        """Return True when 2.5D (x, y) + z(s) altitude profiling is enabled."""
+        return bool(self.enable_sz_profile or self.enable_2_5d)
 
     def __post_init__(self) -> None:
         _require_positive_float("tier2.lookahead_m", self.lookahead_m)
@@ -220,6 +240,12 @@ class Tier2Config:
             "weight_smooth",
             "weight_ref",
             "infeasible_cost_threshold",
+            "sz_weight_start",
+            "sz_weight_nominal",
+            "sz_weight_clearance",
+            "sz_weight_vel",
+            "sz_weight_accel",
+            "sz_weight_smooth",
         ):
             _require_positive_float(f"tier2.{w_name}", getattr(self, w_name))
         _require_positive_float("tier2.goal_tolerance_m", self.goal_tolerance_m)
@@ -231,6 +257,15 @@ class Tier2Config:
                 f"tier2.max_sleep_s ({max_sleep}) must be >= tier2.min_sleep_s ({min_sleep})"
             )
         _require_bool("tier2.enable_2_5d", self.enable_2_5d)
+        _require_bool("tier2.enable_sz_profile", self.enable_sz_profile)
+        sz_min = _require_positive_float("tier2.sz_min_altitude_m", self.sz_min_altitude_m)
+        sz_max = _require_positive_float("tier2.sz_max_altitude_m", self.sz_max_altitude_m)
+        if sz_max <= sz_min:
+            raise ConfigValidationError(
+                f"tier2.sz_max_altitude_m ({sz_max}) must be > tier2.sz_min_altitude_m ({sz_min})"
+            )
+        _require_positive_float("tier2.sz_max_vel_mps", self.sz_max_vel_mps)
+        _require_positive_float("tier2.sz_max_accel_mps2", self.sz_max_accel_mps2)
 
 
 @dataclass(frozen=True)
@@ -247,6 +282,8 @@ class DodgeConfig:
     symmetry_rel_tol: float
     false_trigger_ang_rate_rps: float
     false_trigger_texture_var: float
+    min_override_altitude_m: float = 0.40
+    pitch_roll_gate_rps: float = 0.65
 
     def __post_init__(self) -> None:
         _require_positive_float("dodge.theta_on", self.theta_on)
@@ -274,6 +311,12 @@ class DodgeConfig:
         )
         _require_positive_float(
             "dodge.false_trigger_texture_var", self.false_trigger_texture_var
+        )
+        _require_non_negative_float(
+            "dodge.min_override_altitude_m", self.min_override_altitude_m
+        )
+        _require_non_negative_float(
+            "dodge.pitch_roll_gate_rps", self.pitch_roll_gate_rps
         )
 
 
@@ -342,6 +385,7 @@ class YoloConfig:
     device: str
     torch_num_threads: int
     max_planner_load: float
+    cv2_num_threads: int = 1
 
     def __post_init__(self) -> None:
         _require_non_empty_str("yolo.model_name", self.model_name)
@@ -360,6 +404,7 @@ class YoloConfig:
             raise ConfigValidationError(f"yolo.conf_threshold must be <= 1.0, got {conf}")
         _require_non_empty_str("yolo.device", self.device)
         _require_positive_int("yolo.torch_num_threads", self.torch_num_threads)
+        _require_positive_int("yolo.cv2_num_threads", self.cv2_num_threads)
         max_load = _require_positive_float("yolo.max_planner_load", self.max_planner_load)
         if max_load >= 1.0:
             raise ConfigValidationError(

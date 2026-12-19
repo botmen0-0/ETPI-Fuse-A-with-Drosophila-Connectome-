@@ -54,6 +54,7 @@ class Lplc2LoomingDetector:
         self._timing_registry = (
             timing_registry if timing_registry is not None else DEFAULT_TIMING_REGISTRY
         )
+        cv2.setNumThreads(1)
         self._dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
         # Warm up OpenCV DIS internal buffers once during init so frame 1 avoids cold-start lag.
         _dummy = np.zeros((48, 64), dtype=np.uint8)

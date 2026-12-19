@@ -87,6 +87,7 @@ class TrialResult:
     pre_dodge_reference: tuple[tuple[float, float], ...]
     per_module_cpu_s: dict[str, float]
     metrics: TrialMetricsRecord
+    z_profile_cpu_s: float = 0.0
 
 
 def _draw_demo_side_window(
@@ -156,10 +157,10 @@ def _extract_pre_dodge_reference(
     nav_mode: BaseNavigationMode,
     global_path_xy: np.ndarray,
 ) -> tuple[tuple[float, float], ...]:
-    """Return pre-dodge trajectory snapshot when available, else global A* path."""
-    sm = getattr(nav_mode, "state_machine", None)
-    if sm is not None and sm.pre_dodge_trajectory is not None:
-        pts = sm.pre_dodge_trajectory.positions_xy_m
+    """Return pre-dodge trajectory combined with downstream global route tail for first dodge."""
+    sm = nav_mode.state_machine
+    if sm is not None and sm.pre_dodge_records:
+        pts = sm.pre_dodge_records[0].combined_reference_xy_m
         return tuple((float(p[0]), float(p[1])) for p in pts)
     return tuple((float(p[0]), float(p[1])) for p in global_path_xy)
 
@@ -219,7 +220,6 @@ def run_trial(
         sensor_noise_rng=streams.sensor_noise,
         timing_registry=reg,
     )
-    nav_mode.reset()
 
     yolo_sched = YoloScheduler(
         cfg=effective_cfg.yolo,
@@ -255,6 +255,7 @@ def run_trial(
         world = spawn_scenario(env.client_id, spec)
         yolo_sched.warmup(env.get_downward_frame())
         wall_start_ns = time.perf_counter_ns()
+        nav_mode.reset()
 
         trajectory_log.append(
             (
@@ -266,9 +267,12 @@ def run_trial(
         )
         trajectory_xy.append((float(state.position_m[0]), float(state.position_m[1])))
 
-        prev_planner_s = reg.total_s("planner")
+        prev_planner_s = reg.total_s("planner") + reg.total_s("z_profile")
         m_out = nav_mode.plan_step(state, env.sim_time, dynamic_threat_active=False)
-        yolo_sched.record_planner_cpu(env.sim_time, reg.total_s("planner") - prev_planner_s)
+        yolo_sched.record_planner_cpu(
+            env.sim_time,
+            (reg.total_s("planner") + reg.total_s("z_profile")) - prev_planner_s,
+        )
 
         for step_idx in range(max_steps):
             prev_pos = state.position_m.copy()
@@ -308,26 +312,30 @@ def run_trial(
             if stop_on_collision and col_ev.occurred:
                 break
 
-            fwd_gray = (
-                env.get_forward_frame()
-                if (env.is_forward_frame_tick and (mode_flags.tier3_enabled or demo))
-                else None
-            )
+            fwd_gray: np.ndarray | None = None
+            if env.is_forward_frame_tick and (
+                mode_flags.tier3_enabled
+                or demo
+                or effective_cfg.sim.always_render_forward_camera
+            ):
+                rendered_fwd = env.get_forward_frame()
+                # Preserve channel separation: drop rendered frames in baseline/ablation.
+                fwd_gray = rendered_fwd if mode_flags.tier3_enabled else None
             dyn_truth = tuple(
                 TrueObstacleState(
                     obstacle_id=100 + idx,
-                    position_m=np.array([pos_xy[0], pos_xy[1], effective_cfg.sim.flight_altitude_m]),
-                    velocity_mps=np.array([vel_xy[0], vel_xy[1], 0.0]),
+                    position_m=pos_3d,
+                    velocity_mps=vel_3d,
                     radius_m=rad,
                     is_static=False,
                 )
-                for idx, (pos_xy, vel_xy, rad) in enumerate(
+                for idx, (pos_3d, vel_3d, rad) in enumerate(
                     world.true_dynamic_obstacles(state.sim_time_s)
                 )
             )
             threat_active = any(t0 <= state.sim_time_s <= t1 for t0, t1 in threat_windows)
 
-            prev_planner_s = reg.total_s("planner")
+            prev_planner_s = reg.total_s("planner") + reg.total_s("z_profile")
             m_out = nav_mode.plan_step(
                 state=state,
                 sim_time_s=state.sim_time_s,
@@ -337,12 +345,11 @@ def run_trial(
             )
             yolo_sched.record_planner_cpu(
                 state.sim_time_s,
-                reg.total_s("planner") - prev_planner_s,
+                (reg.total_s("planner") + reg.total_s("z_profile")) - prev_planner_s,
             )
 
             if m_out.dodge_triggered:
-                dodge_ctrl = getattr(nav_mode, "_tier3_dodge", None)
-                last_cmd = getattr(nav_mode, "_last_dodge_cmd", None)
+                last_cmd = m_out.dodge_cmd
                 ovr = (
                     (
                         float(last_cmd.override_target_m[0]),
@@ -362,7 +369,6 @@ def run_trial(
                         override_target_m=ovr,
                     )
                 )
-                del dodge_ctrl
 
             def _capture_downward() -> np.ndarray:
                 nonlocal latest_down_frame
@@ -405,14 +411,12 @@ def run_trial(
     rtf = flight_sim_s / wall_seconds if wall_seconds > 0.0 else 0.0
     per_module_cpu = reg.report_seconds()
     planner_cpu_s = per_module_cpu["planner"]
+    z_profile_cpu_s = per_module_cpu["z_profile"]
     reflex_cpu_s = per_module_cpu["reflex"]
     cpu_pct = reg.cpu_percent(flight_sim_s)
     yolo_stats = yolo_sched.stats(flight_sim_s=flight_sim_s, wall_time_s=wall_seconds)
 
-    dodge_ctrl_ref = getattr(nav_mode, "_tier3_dodge", None)
-    false_triggers = (
-        dodge_ctrl_ref.false_triggers if dodge_ctrl_ref is not None else ()
-    )
+    false_triggers = nav_mode.false_triggers
     first_col = collision_monitor.first_collision
     collided = collision_monitor.collided
     success = goal_reached and not collided
@@ -444,13 +448,13 @@ def run_trial(
         yolo_frames_completed=int(yolo_stats["completed"]),
         yolo_frames_discarded=int(yolo_stats["discarded"]),
         yolo_throughput_fps=float(yolo_stats["simulated_fps"]),
-        num_tier2_wakes=nav_mode.teb_call_count,
+        num_tier2_wakes=nav_mode.wake_up_count,
         num_tier3_dodges=len(dodge_events),
         experiment_group=experiment_group,
         lookahead_m=float(effective_cfg.tier2.lookahead_m),
         sense_range_m=float(effective_cfg.sense_teb.range_m),
         sense_delay_s=float(effective_cfg.sense_teb.delay_s),
-        z_profile_cpu_s=0.0,
+        z_profile_cpu_s=z_profile_cpu_s,
         yolo_started=int(yolo_stats["started"]),
         yolo_skipped=int(yolo_stats["skipped"]),
         rtf=rtf,
@@ -470,7 +474,7 @@ def run_trial(
         flight_sim_s,
         wall_seconds,
         rtf,
-        nav_mode.teb_call_count,
+        nav_mode.wake_up_count,
         len(dodge_events),
         cpu_pct,
         float(yolo_stats["simulated_fps"]),
@@ -489,7 +493,7 @@ def run_trial(
         min_clearance_m=collision_monitor.min_distance_m,
         dodge_events=tuple(dodge_events),
         false_triggers=false_triggers,
-        wake_up_count=nav_mode.teb_call_count,
+        wake_up_count=nav_mode.wake_up_count,
         wake_timestamps_s=nav_mode.wake_timestamps_s,
         dodge_timestamps_s=nav_mode.dodge_timestamps_s,
         planner_cpu_s=planner_cpu_s,
@@ -504,6 +508,7 @@ def run_trial(
         pre_dodge_reference=pre_dodge_ref,
         per_module_cpu_s=per_module_cpu,
         metrics=metrics,
+        z_profile_cpu_s=z_profile_cpu_s,
     )
 
 
@@ -586,7 +591,7 @@ def main(argv: list[str] | None = None) -> int:
         "--scenario",
         type=str,
         default="dynamic_crossing",
-        choices=["static_corridor", "dynamic_crossing", "cluttered_slalom"],
+        choices=["static_corridor", "dynamic_crossing", "cluttered_slalom", "vertical_corridor"],
         help="Scenario type.",
     )
     parser.add_argument("--speed", type=float, default=5.0, help="Dynamic threat speed (m/s).")
@@ -618,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         demo=args.demo,
     )
 
-    print(
+    summary_line = (
         f"mode={result.mode} scenario={result.scenario} speed={result.speed_mps:.1f} seed={result.seed} | "
         f"success={result.success} collided={result.collided} col_t={result.collision_time} | "
         f"flight={result.flight_sim_seconds:.2f}s wall={result.wall_seconds:.2f}s rtf={result.rtf:.2f} | "
@@ -627,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         f"cpu%={result.cpu_percent:.2f}% | yolo_completed={result.yolo_counters['completed']} "
         f"yolo_fps={result.yolo_counters['simulated_fps']:.2f}"
     )
+    _LOGGER.info("%s", summary_line)
     return 0
 
 

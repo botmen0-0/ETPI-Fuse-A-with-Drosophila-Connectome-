@@ -67,10 +67,28 @@ class LatencyModel:
         """Initialize latency distribution settings from ``YoloConfig``."""
         self._cfg = cfg
         self._measurements_s: list[float] = []
+        self._frozen_median_s: float | None = None
 
-    def reset(self) -> None:
-        """Clear recorded empirical inference durations."""
+    def reset(self, clear_frozen: bool = False) -> None:
+        """Clear recorded empirical inference durations (preserving frozen calibration unless requested)."""
         self._measurements_s.clear()
+        if clear_frozen:
+            self._frozen_median_s = None
+
+    @property
+    def frozen_median_s(self) -> float | None:
+        """Return pre-trial frozen calibrated median latency in seconds, if set."""
+        return self._frozen_median_s
+
+    def freeze_median(self, median_s: float) -> None:
+        """Freeze a fixed calibrated median latency anchor across paired runs."""
+        if median_s <= 0.0:
+            raise ValueError(f"median_s must be > 0, got {median_s}")
+        self._frozen_median_s = float(median_s)
+
+    def clear_frozen_median(self) -> None:
+        """Clear any frozen median latency override."""
+        self._frozen_median_s = None
 
     @property
     def measurements_s(self) -> tuple[float, ...]:
@@ -84,7 +102,9 @@ class LatencyModel:
         self._measurements_s.append(float(duration_s))
 
     def median_s(self) -> float:
-        """Return anchored median latency (measured median if available, else fallback)."""
+        """Return deterministic median latency anchor (frozen, measured if enabled, or fallback)."""
+        if self._frozen_median_s is not None:
+            return self._frozen_median_s
         if self._cfg.median_from_measured and self._measurements_s:
             return float(np.median(self._measurements_s))
         return float(self._cfg.fallback_median_s)

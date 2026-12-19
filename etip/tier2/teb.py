@@ -54,6 +54,7 @@ class TebWaypoint:
     z_m: float
     vx_mps: float
     vy_mps: float
+    vz_mps: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -120,18 +121,25 @@ def _coerce_obstacle(obs: Any, default_id: int = 0) -> TebObstacle:
 
 def project_obstacles_to_2d(
     obstacles: Sequence[Any],
-    flight_altitude_m: float,
-    vertical_clearance_m: float,
+    flight_altitude_m: float | None = None,
+    vertical_clearance_m: float = 0.35,
     static_footprints_xy: Sequence[tuple[float, float, float, float]] = (),
+    *,
+    current_z_m: float | None = None,
 ) -> tuple[list[_ProjectedCircle2D], list[_ProjectedBox2D]]:
-    """Project all 3D obstacles intersecting ``altitude +/- vertical_clearance_m`` into 2D.
+    """Project all 3D obstacles intersecting ``current_z_m +/- vertical_clearance_m`` into 2D.
 
     Static 2D map footprints ``(x_min, y_min, x_max, y_max)`` are converted into
     exact axis-aligned 2D boxes; 3D boxes and spheres are filtered by vertical
-    overlap before projection.
+    overlap with the drone's current altitude window before projection.
     """
-    z_lo = flight_altitude_m - vertical_clearance_m
-    z_hi = flight_altitude_m + vertical_clearance_m
+    ref_z_m = (
+        float(current_z_m)
+        if current_z_m is not None
+        else (float(flight_altitude_m) if flight_altitude_m is not None else 1.0)
+    )
+    z_lo = ref_z_m - vertical_clearance_m
+    z_hi = ref_z_m + vertical_clearance_m
 
     circles: list[_ProjectedCircle2D] = []
     boxes: list[_ProjectedBox2D] = []
@@ -393,6 +401,21 @@ class TebLocalPlanner:
         )
         return waypoints, knot_vels, timestamps, min_center_to_surface, max_speed, max_accel
 
+    def project_obstacles_to_2d(
+        self,
+        obstacles: Sequence[Any],
+        current_z_m: float | None = None,
+        static_footprints_xy: Sequence[tuple[float, float, float, float]] = (),
+    ) -> tuple[list[_ProjectedCircle2D], list[_ProjectedBox2D]]:
+        """Project 3D obstacles intersecting ``current_z_m +/- vertical_clearance_m`` into 2D."""
+        ref_z = self._altitude_m if current_z_m is None else float(current_z_m)
+        return project_obstacles_to_2d(
+            obstacles=obstacles,
+            vertical_clearance_m=self._cfg.vertical_clearance_m,
+            static_footprints_xy=static_footprints_xy,
+            current_z_m=ref_z,
+        )
+
     def plan(
         self,
         current_xy_m: np.ndarray | Sequence[float],
@@ -402,6 +425,8 @@ class TebLocalPlanner:
         reference_waypoints_xy_m: np.ndarray | None = None,
         static_footprints_xy: Sequence[tuple[float, float, float, float]] = (),
         predicted_rollout: Sequence[Sequence[Any]] | None = None,
+        current_z_m: float | None = None,
+        flight_altitude_m_override: float | None = None,
     ) -> TebTrajectory:
         """Optimize a collision-free 2D TEB trajectory over the configured horizon."""
         t0_ns = time.perf_counter_ns()
@@ -427,10 +452,18 @@ class TebLocalPlanner:
             else:
                 rollout_source = obstacles
 
-            circles, boxes = project_obstacles_to_2d(
+            proj_altitude_m = (
+                float(current_z_m)
+                if current_z_m is not None
+                else (
+                    float(flight_altitude_m_override)
+                    if flight_altitude_m_override is not None
+                    else self._altitude_m
+                )
+            )
+            circles, boxes = self.project_obstacles_to_2d(
                 obstacles=rollout_source,
-                flight_altitude_m=self._altitude_m,
-                vertical_clearance_m=cfg.vertical_clearance_m,
+                current_z_m=proj_altitude_m,
                 static_footprints_xy=static_footprints_xy,
             )
 

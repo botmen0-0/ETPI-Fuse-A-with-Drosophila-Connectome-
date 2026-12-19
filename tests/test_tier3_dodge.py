@@ -182,3 +182,40 @@ def test_false_trigger_logging_causes() -> None:
     assert ctrl.false_triggers[0].suspected_cause == "fast camera motion"
     assert ctrl.false_triggers[1].suspected_cause == "textured surface"
     assert ctrl.false_triggers[2].suspected_cause == "unknown"
+
+
+def test_dodge_vertical_floor_clamp_and_pitch_roll_gate() -> None:
+    """'up' sector dodge clamps target above floor and high pitch/roll rate suppresses triggers."""
+    cfg = load_config()
+    min_safe_z = max(cfg.drone.collision_threshold_m, cfg.tier2.sz_min_altitude_m)
+    dodge_cfg = replace(cfg.dodge, theta_on=1.0, offset_m=0.50, pitch_roll_gate_rps=1.5)
+    ctrl = LoomingDodgeController(dodge_cfg, min_altitude_m=min_safe_z)
+
+    # 1. Rapid pitch maneuver (2.2 rad/s > 1.5) suppresses false looming trigger cleanly.
+    suppressed = ctrl.update(
+        _make_looming(up=2.2, t_s=0.05),
+        sim_time_s=0.05,
+        current_pos_m=np.array([2.0, 0.0, 0.45], dtype=np.float64),
+        drone_ang_vel_rps=np.array([0.0, 2.2, 0.0], dtype=np.float64),
+        dynamic_threat_active=False,
+    )
+    assert suppressed.state == ReflexState.IDLE
+    assert suppressed.active is False
+    assert suppressed.triggered_this_step is False
+    assert suppressed.wake_interrupt is False
+    assert suppressed.suppressed_by_ang_rate is True
+    assert ctrl.trigger_count == 0
+
+    # 2. Slow body rate with 'up' sector near floor clamps override target >= max(collision_threshold, sz_min_altitude).
+    low_pos = np.array([2.0, 0.0, 0.45], dtype=np.float64)
+    cmd = ctrl.update(
+        _make_looming(up=2.0, t_s=0.10),
+        sim_time_s=0.10,
+        current_pos_m=low_pos,
+        drone_ang_vel_rps=np.array([0.0, 0.2, 0.0], dtype=np.float64),
+    )
+    assert cmd.triggered_this_step is True
+    assert cmd.dodge_direction == "down"
+    assert cmd.override_target_m is not None
+    assert cmd.override_target_m[2] == pytest.approx(min_safe_z)
+    assert cmd.override_target_m[2] >= min_safe_z

@@ -136,3 +136,48 @@ def test_teb_2d_altitude_projection_and_infeasible_dead_end() -> None:
     )
     assert traj.feasible is False
     assert traj.status == "infeasible"
+
+
+def test_dynamic_obstacle_projected_by_current_z_not_flight_altitude() -> None:
+    """Dynamic obstacles are included/excluded by current_z_m +/- vertical_clearance_m."""
+    cfg = load_config()
+    planner = TebLocalPlanner(cfg.tier2, cfg.drone, flight_altitude_m=1.0)
+
+    # Dynamic obstacle flying high at z = 1.9 m (radius = 0.25 -> z span [1.65, 2.15]).
+    # Disjoint from flight_altitude_m=1.0 +/- 0.35 ([0.65, 1.35]),
+    # but overlaps current_z_m=1.8 +/- 0.35 ([1.45, 2.15]).
+    high_dyn = (
+        TebObstacle(
+            obstacle_id=101,
+            position_m=np.array([2.0, 0.0, 1.9], dtype=np.float64),
+            velocity_mps=np.array([0.0, 0.0, 0.0], dtype=np.float64),
+            radius_m=0.25,
+            is_static=False,
+        ),
+    )
+
+    circles_low, _ = planner.project_obstacles_to_2d(high_dyn, current_z_m=1.0)
+    circles_high, _ = planner.project_obstacles_to_2d(high_dyn, current_z_m=1.8)
+    assert len(circles_low) == 0
+    assert len(circles_high) == 1
+
+    ref = np.column_stack([np.linspace(0.0, 4.0, 17), np.zeros(17)])
+    traj_at_1m = planner.plan(
+        current_xy_m=np.array([0.0, 0.0]),
+        current_vel_xy_mps=np.array([1.5, 0.0]),
+        subgoal_xy_m=np.array([4.0, 0.0]),
+        obstacles=high_dyn,
+        reference_waypoints_xy_m=ref,
+        current_z_m=1.0,
+    )
+    traj_at_1_8m = planner.plan(
+        current_xy_m=np.array([0.0, 0.0]),
+        current_vel_xy_mps=np.array([1.5, 0.0]),
+        subgoal_xy_m=np.array([4.0, 0.0]),
+        obstacles=high_dyn,
+        reference_waypoints_xy_m=ref,
+        current_z_m=1.8,
+    )
+    # At z=1.0m obstacle is excluded -> straight centerline; at z=1.8m planner bends around it.
+    assert float(np.max(np.abs(traj_at_1m.positions_xy_m[:, 1]))) < 0.05
+    assert float(np.max(np.abs(traj_at_1_8m.positions_xy_m[:, 1]))) > 0.25

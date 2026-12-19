@@ -49,13 +49,56 @@ class WakeEvent:
     detail: str = ""
 
 
+def _build_pre_dodge_reference_polyline(
+    local_positions_xy: np.ndarray,
+    global_waypoints_xy: np.ndarray,
+    checkpoint_xy: np.ndarray | None = None,
+) -> np.ndarray:
+    """Concatenate pre-dodge local TEB band with downstream global route tail beyond checkpoint."""
+    pts = np.asarray(local_positions_xy, dtype=np.float64).reshape(-1, 2)
+    g_wps = np.asarray(global_waypoints_xy, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] == 0:
+        return g_wps.copy()
+    if g_wps.shape[0] == 0:
+        return pts.copy()
+
+    anchor = (
+        np.asarray(checkpoint_xy, dtype=np.float64).ravel()[0:2]
+        if checkpoint_xy is not None
+        else pts[-1]
+    )
+    dists = np.linalg.norm(g_wps - anchor[None, :], axis=1)
+    nearest_idx = int(np.argmin(dists))
+    tail = g_wps[nearest_idx + 1 :]
+    if tail.shape[0] == 0:
+        return pts.copy()
+    return np.vstack([pts, tail])
+
+
 @dataclass(frozen=True)
 class PreDodgeRecord:
-    """Snapshot of the pre-dodge planned trajectory for post-dodge recovery RMSE."""
+    """Snapshot of the pre-dodge planned trajectory and full reference polyline."""
 
     interrupt_time_s: float
     trajectory: TebTrajectory
     global_waypoints_xy_m: np.ndarray
+    checkpoint_xy_m: np.ndarray | None = None
+    reference_polyline_xy_m: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.reference_polyline_xy_m is None:
+            ref = _build_pre_dodge_reference_polyline(
+                self.trajectory.positions_xy_m,
+                self.global_waypoints_xy_m,
+                self.checkpoint_xy_m,
+            )
+            object.__setattr__(self, "reference_polyline_xy_m", ref)
+
+    @property
+    def combined_reference_xy_m(self) -> np.ndarray:
+        """Return pre-dodge local band concatenated with downstream global route tail."""
+        assert self.reference_polyline_xy_m is not None
+        return self.reference_polyline_xy_m
 
 
 @dataclass(frozen=True)
@@ -71,35 +114,44 @@ class StateMachineDecision:
     command_waypoint: TebWaypoint | None
     checkpoint_xy_m: np.ndarray | None
     dodge_hold_active: bool
+    teb_solves: int = 0
 
 
 def _interpolate_trajectory(
     traj: TebTrajectory,
     elapsed_s: float,
 ) -> TebWaypoint:
-    """Interpolate a ``TebTrajectory`` at ``elapsed_s`` since plan activation."""
+    """Interpolate a ``TebTrajectory`` (including 2.5D ``z``/``vz``) at ``elapsed_s``."""
     ts = traj.timestamps_s
     pts = traj.positions_xy_m
     vels = traj.velocities_xy_mps
-    z_m = traj.waypoints[0].z_m if traj.waypoints else 1.0
+    wps = traj.waypoints
+    z_arr = np.array([wp.z_m for wp in wps], dtype=np.float64) if wps else np.ones(pts.shape[0])
+    vz_arr = (
+        np.array([wp.vz_mps for wp in wps], dtype=np.float64)
+        if wps
+        else np.zeros(pts.shape[0])
+    )
 
     if pts.shape[0] == 1 or elapsed_s <= 0.0:
         return TebWaypoint(
             t_s=0.0,
             x_m=float(pts[0, 0]),
             y_m=float(pts[0, 1]),
-            z_m=z_m,
+            z_m=float(z_arr[0]),
             vx_mps=float(vels[0, 0]),
             vy_mps=float(vels[0, 1]),
+            vz_mps=float(vz_arr[0]),
         )
     if elapsed_s >= float(ts[-1]):
         return TebWaypoint(
             t_s=float(ts[-1]),
             x_m=float(pts[-1, 0]),
             y_m=float(pts[-1, 1]),
-            z_m=z_m,
+            z_m=float(z_arr[-1]),
             vx_mps=0.0,
             vy_mps=0.0,
+            vz_mps=0.0,
         )
 
     idx = int(np.searchsorted(ts, elapsed_s, side="right")) - 1
@@ -108,13 +160,16 @@ def _interpolate_trajectory(
     alpha = (elapsed_s - float(ts[idx])) / span if span > 1e-9 else 0.0
     pos = pts[idx] + alpha * (pts[idx + 1] - pts[idx])
     vel = vels[idx] + alpha * (vels[idx + 1] - vels[idx])
+    z_interp = float(z_arr[idx] + alpha * (z_arr[idx + 1] - z_arr[idx]))
+    vz_interp = float(vz_arr[idx] + alpha * (vz_arr[idx + 1] - vz_arr[idx]))
     return TebWaypoint(
         t_s=float(elapsed_s),
         x_m=float(pos[0]),
         y_m=float(pos[1]),
-        z_m=z_m,
+        z_m=z_interp,
         vx_mps=float(vel[0]),
         vy_mps=float(vel[1]),
+        vz_mps=vz_interp,
     )
 
 
@@ -129,6 +184,7 @@ class IntermittentPlannerSM:
         sense_teb_fn: Callable[[float, np.ndarray, float], Sequence[Any]] | None = None,
         tier1_replan_fn: Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None = None,
         static_footprints_xy: Sequence[tuple[float, float, float, float]] = (),
+        z_profile_fn: Callable[[TebTrajectory], TebTrajectory] | None = None,
     ) -> None:
         """Initialize the Tier 2 state machine and optional subsystem callbacks."""
         self._cfg = cfg
@@ -137,6 +193,7 @@ class IntermittentPlannerSM:
         self._sense_teb_fn = sense_teb_fn
         self._tier1_replan_fn = tier1_replan_fn
         self._static_footprints_xy = tuple(static_footprints_xy)
+        self._z_profile_fn = z_profile_fn
 
         self._state = PlannerState.WAKE_AND_PLAN
         self._global_waypoints = np.empty((0, 2), dtype=np.float64)
@@ -153,6 +210,8 @@ class IntermittentPlannerSM:
         self._post_dodge_target_xy: np.ndarray | None = None
 
         self._wake_count = 0
+        self._teb_solve_count = 0
+        self._no_path_hold = False
         self._wake_events: list[WakeEvent] = []
         self._pre_dodge_records: list[PreDodgeRecord] = []
 
@@ -180,6 +239,11 @@ class IntermittentPlannerSM:
     def wake_count(self) -> int:
         """Return total number of Tier 2 wake-ups in the current flight."""
         return self._wake_count
+
+    @property
+    def teb_solve_count(self) -> int:
+        """Return total number of TEB solver calls (including dead-end retries)."""
+        return self._teb_solve_count
 
     @property
     def active_trajectory(self) -> TebTrajectory | None:
@@ -226,6 +290,8 @@ class IntermittentPlannerSM:
         self._awaiting_dodge_release = False
         self._post_dodge_target_xy = None
         self._wake_count = 0
+        self._teb_solve_count = 0
+        self._no_path_hold = self._global_waypoints.shape[0] == 0
         self._wake_events.clear()
         self._pre_dodge_records.clear()
 
@@ -234,6 +300,9 @@ class IntermittentPlannerSM:
         self._global_waypoints = np.asarray(global_waypoints_xy_m, dtype=np.float64).reshape(-1, 2)
         if self._global_waypoints.shape[0] > 0:
             self._goal_xy = self._global_waypoints[-1].copy()
+            self._no_path_hold = False
+        else:
+            self._no_path_hold = True
 
     def notify_tier3_interrupt(
         self,
@@ -248,11 +317,20 @@ class IntermittentPlannerSM:
             else np.asarray(post_dodge_pos_xy_m, dtype=np.float64).ravel()[0:2]
         )
         if self._active_trajectory is not None:
+            ref_poly = _build_pre_dodge_reference_polyline(
+                self._active_trajectory.positions_xy_m,
+                self._global_waypoints,
+                self._checkpoint_xy,
+            )
             self._pre_dodge_records.append(
                 PreDodgeRecord(
                     interrupt_time_s=float(sim_time_s),
                     trajectory=self._active_trajectory,
                     global_waypoints_xy_m=self._global_waypoints.copy(),
+                    checkpoint_xy_m=(
+                        None if self._checkpoint_xy is None else self._checkpoint_xy.copy()
+                    ),
+                    reference_polyline_xy_m=ref_poly,
                 )
             )
         if self._state != PlannerState.WAKE_AND_PLAN:
@@ -298,12 +376,26 @@ class IntermittentPlannerSM:
         plan_from_vel_xy: np.ndarray,
         drone_yaw_rad: float,
         reason: WakeReason,
+        current_z_m: float | None = None,
     ) -> tuple[TebTrajectory | None, np.ndarray, WakeReason]:
         """Call sense_teb() once, run TEB to lookahead D, and recover via Tier 1 on dead-end."""
         if self._teb is None:
             raise RuntimeError("IntermittentPlannerSM requires a TebLocalPlanner instance to plan.")
 
         self._wake_count += 1
+        if self._global_waypoints.shape[0] == 0:
+            self._no_path_hold = True
+            self._wake_events.append(
+                WakeEvent(
+                    sim_time_s=float(sim_time_s),
+                    reason=WakeReason.DEAD_END,
+                    checkpoint_xy_m=plan_from_xy.copy(),
+                    detail="No global waypoints ('no path'); holding hover",
+                )
+            )
+            self._last_plan_time_s = float(sim_time_s)
+            return None, plan_from_xy.copy(), WakeReason.DEAD_END
+
         obstacles = (
             self._sense_teb_fn(sim_time_s, plan_from_xy, drone_yaw_rad)
             if self._sense_teb_fn is not None
@@ -311,6 +403,7 @@ class IntermittentPlannerSM:
         )
 
         subgoal_xy, _ = self._teb.select_lookahead_goal(plan_from_xy, self._global_waypoints)
+        self._teb_solve_count += 1
         traj = self._teb.plan(
             current_xy_m=plan_from_xy,
             current_vel_xy_mps=plan_from_vel_xy,
@@ -318,6 +411,7 @@ class IntermittentPlannerSM:
             obstacles=obstacles,
             reference_waypoints_xy_m=self._global_waypoints,
             static_footprints_xy=self._static_footprints_xy,
+            current_z_m=current_z_m,
         )
 
         final_reason = reason
@@ -344,6 +438,7 @@ class IntermittentPlannerSM:
                     subgoal_xy, _ = self._teb.select_lookahead_goal(
                         plan_from_xy, self._global_waypoints
                     )
+                    self._teb_solve_count += 1
                     traj = self._teb.plan(
                         current_xy_m=plan_from_xy,
                         current_vel_xy_mps=plan_from_vel_xy,
@@ -351,8 +446,14 @@ class IntermittentPlannerSM:
                         obstacles=obstacles,
                         reference_waypoints_xy_m=self._global_waypoints,
                         static_footprints_xy=self._static_footprints_xy,
+                        current_z_m=current_z_m,
                     )
+                else:
+                    self._no_path_hold = True
+                    self._last_plan_time_s = float(sim_time_s)
+                    return None, plan_from_xy.copy(), final_reason
         else:
+            self._no_path_hold = False
             self._wake_events.append(
                 WakeEvent(
                     sim_time_s=float(sim_time_s),
@@ -360,6 +461,9 @@ class IntermittentPlannerSM:
                     checkpoint_xy_m=subgoal_xy.copy(),
                 )
             )
+
+        if traj.feasible and self._z_profile_fn is not None:
+            traj = self._z_profile_fn(traj)
 
         self._last_plan_time_s = float(sim_time_s)
         return traj, subgoal_xy, final_reason
@@ -370,24 +474,32 @@ class IntermittentPlannerSM:
         current_xy: np.ndarray,
     ) -> bool:
         """Check whether checkpoint D (or continuous replan interval) has been reached."""
-        if self._active_trajectory is None or self._checkpoint_xy is None:
-            return True
-
         if self._continuous_mode:
             replan_period_s = 1.0 / self._cfg.replan_hz
             return (sim_time_s - self._last_plan_time_s) >= (replan_period_s - 1e-9)
+
+        if self._no_path_hold or self._global_waypoints.shape[0] == 0:
+            elapsed_on_hold = sim_time_s - self._plan_start_time_s
+            return elapsed_on_hold >= self._cfg.max_sleep_s
+
+        if self._active_trajectory is None or self._checkpoint_xy is None:
+            return True
 
         dist_to_goal = float(np.linalg.norm(self._goal_xy - current_xy))
         if dist_to_goal <= self._cfg.goal_tolerance_m:
             return False
 
+        elapsed_on_plan = sim_time_s - self._plan_start_time_s
         dist_to_checkpoint = float(np.linalg.norm(self._checkpoint_xy - current_xy))
         checkpoint_is_final_goal = (
             float(np.linalg.norm(self._checkpoint_xy - self._goal_xy)) <= 1e-3
         )
-        elapsed_on_plan = sim_time_s - self._plan_start_time_s
 
-        if not checkpoint_is_final_goal and dist_to_checkpoint <= self._cfg.wake_distance_m:
+        if (
+            not checkpoint_is_final_goal
+            and elapsed_on_plan >= self._cfg.min_sleep_s
+            and dist_to_checkpoint <= self._cfg.wake_distance_m
+        ):
             return True
         if elapsed_on_plan >= max(self._cfg.min_sleep_s, self._active_trajectory.total_duration_s):
             return True
@@ -401,12 +513,14 @@ class IntermittentPlannerSM:
         drone_yaw_rad: float = 0.0,
         dodge_active: bool = False,
         post_dodge_pos_xy_m: np.ndarray | Sequence[float] | None = None,
+        current_z_m: float | None = None,
     ) -> StateMachineDecision:
         """Advance the Tier 2 FSM by one control/sim tick."""
         cur_xy = np.asarray(current_xy_m, dtype=np.float64).ravel()[0:2]
         cur_vel = np.asarray(current_vel_xy_mps, dtype=np.float64).ravel()[0:2]
 
         did_plan = False
+        solves_before = self._teb_solve_count
         wake_reason: WakeReason | None = None
 
         # Handle interrupt trigger arriving directly through step() or notify_tier3_interrupt().
@@ -429,6 +543,7 @@ class IntermittentPlannerSM:
                 plan_from_vel_xy=plan_vel,
                 drone_yaw_rad=drone_yaw_rad,
                 reason=WakeReason.INTERRUPT,
+                current_z_m=current_z_m,
             )
             did_plan = True
             if dodge_active:
@@ -478,6 +593,7 @@ class IntermittentPlannerSM:
                 plan_from_vel_xy=cur_vel,
                 drone_yaw_rad=drone_yaw_rad,
                 reason=trigger,
+                current_z_m=current_z_m,
             )
             did_plan = True
             self._active_trajectory = traj
@@ -505,4 +621,5 @@ class IntermittentPlannerSM:
                 None if self._checkpoint_xy is None else self._checkpoint_xy.copy()
             ),
             dodge_hold_active=self._awaiting_dodge_release,
+            teb_solves=self._teb_solve_count - solves_before,
         )

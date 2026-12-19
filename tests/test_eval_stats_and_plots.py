@@ -287,3 +287,66 @@ def test_plots_save_png_and_pdf_and_handle_empty_recovery(tmp_path: Path) -> Non
     no_rec = [_make_record(mode="proposed", speed_mps=5.0, trial_index=0, collided=False, cpu_percent=5.0, recovery_rmse=None)]
     empty_png, empty_pdf = plot_path_recovery_rmse(no_rec, tmp_path / "empty_rmse")
     assert empty_png.is_file() and empty_pdf.is_file()
+
+
+def test_tune_theta_json_and_run_eval_cli(tmp_path: Path) -> None:
+    """scripts/run_eval.py ingests benchmark JSONL + tune_theta theta_sweep.json cleanly."""
+    import json
+
+    from etip.eval.metrics import append_trial_jsonl
+    from scripts.run_eval import main as run_eval_main
+    from scripts.tune_theta import ThetaSweepRow
+
+    records = _build_synthetic_benchmark_records()
+    trials_jsonl = tmp_path / "benchmark_trials.jsonl"
+    for rec in records:
+        append_trial_jsonl(rec, trials_jsonl)
+
+    rows = [
+        ThetaSweepRow(
+            theta_on=0.5,
+            false_trigger_trial_rate=0.6,
+            false_triggers_total=3,
+            detection_rate_by_speed={5.0: 1.0},
+            lead_time_by_speed_s={5.0: 0.4},
+        ),
+        ThetaSweepRow(
+            theta_on=1.3,
+            false_trigger_trial_rate=0.0,
+            false_triggers_total=0,
+            detection_rate_by_speed={5.0: 1.0},
+            lead_time_by_speed_s={5.0: 0.35},
+        ),
+    ]
+    sweep_json = tmp_path / "theta_sweep.json"
+    from dataclasses import asdict
+
+    sweep_payload = [
+        {
+            **asdict(r),
+            "detection_rate_by_speed": {str(k): v for k, v in r.detection_rate_by_speed.items()},
+            "lead_time_by_speed_s": {str(k): v for k, v in r.lead_time_by_speed_s.items()},
+            "chosen_theta_on": 1.3,
+        }
+        for r in rows
+    ]
+    sweep_json.write_text(json.dumps(sweep_payload, indent=2), encoding="utf-8")
+
+    eval_out = tmp_path / "eval_out"
+    rc = run_eval_main(
+        [
+            "--trials-jsonl",
+            str(trials_jsonl),
+            "--theta-sweep",
+            str(sweep_json),
+            "--output-dir",
+            str(eval_out),
+        ]
+    )
+    assert rc == 0
+    assert (eval_out / "stats" / "statistical_report.md").is_file()
+    assert (eval_out / "stats" / "hypothesis_tests.csv").is_file()
+    assert (eval_out / "figures" / "false_trigger_vs_theta.png").is_file()
+    assert (eval_out / "figures" / "false_trigger_vs_theta.pdf").is_file()
+    assert (eval_out / "figures" / "collision_rate_vs_speed.png").is_file()
+    assert (eval_out / "figures" / "fixed_d_sweep.pdf").is_file()

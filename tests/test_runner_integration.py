@@ -89,3 +89,46 @@ def test_same_seed_reproduces_identical_trial_results() -> None:
     assert r1.yolo_counters["completed"] == r2.yolo_counters["completed"]
     assert r1.yolo_counters["discarded"] == r2.yolo_counters["discarded"]
     assert r1.yolo_counters["skipped"] == r2.yolo_counters["skipped"]
+
+
+def test_paired_yolo_determinism_under_default_config_and_jitter() -> None:
+    """Under default config, wall-clock YOLO jitter does not alter simulated YOLO counters."""
+    import time as _time
+
+    cfg = load_config()
+    assert cfg.yolo.median_from_measured is False
+    short_cfg = replace(cfg, sim=replace(cfg.sim, max_flight_time_s=3.5))
+
+    def _make_timed_fake(delay_s: float):
+        def _fn(frame: np.ndarray) -> tuple[YoloDetection, ...]:
+            _time.sleep(delay_s)
+            return _fast_fake_yolo(frame)
+
+        return _fn
+
+    r_fast = run_trial(
+        mode="proposed",
+        speed=5.0,
+        seed=2,
+        config=short_cfg,
+        scenario_name="dynamic_crossing",
+        yolo_model_fn=_make_timed_fake(0.0005),
+    )
+    r_slow = run_trial(
+        mode="proposed",
+        speed=5.0,
+        seed=2,
+        config=short_cfg,
+        scenario_name="dynamic_crossing",
+        yolo_model_fn=_make_timed_fake(0.0040),
+    )
+
+    assert r_fast.yolo_counters["started"] == r_slow.yolo_counters["started"]
+    assert r_fast.yolo_counters["completed"] == r_slow.yolo_counters["completed"]
+    assert r_fast.yolo_counters["discarded"] == r_slow.yolo_counters["discarded"]
+    assert r_fast.yolo_counters["skipped"] == r_slow.yolo_counters["skipped"]
+    assert r_fast.yolo_counters["mean_simulated_latency_s"] == pytest.approx(
+        r_slow.yolo_counters["mean_simulated_latency_s"],
+        abs=5e-4,
+    )
+    assert r_slow.yolo_counters["yolo_inference_total_s"] > r_fast.yolo_counters["yolo_inference_total_s"]

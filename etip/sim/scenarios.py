@@ -30,6 +30,12 @@ class StaticBox:
     center_m: np.ndarray
     half_extents_m: np.ndarray
     rgba: tuple[float, float, float, float] = (0.55, 0.40, 0.28, 1.0)
+    obstacle_kind: str = "pillar"
+
+    @property
+    def is_full_height(self) -> bool:
+        """Return True for full-height walls/pillars that belong in the 2D (x, y) map."""
+        return self.obstacle_kind in {"wall", "pillar"}
 
     @property
     def footprint_xy(self) -> tuple[float, float, float, float]:
@@ -82,6 +88,8 @@ class ScenarioSpec:
     dynamic_spheres: tuple[DynamicSphere, ...]
     ground_targets: tuple[GroundTargetSpec, ...]
     enable_2_5d_layout: bool
+    vertical_boxes: tuple[StaticBox, ...] = ()
+    full_height_footprints_xy: tuple[tuple[float, float, float, float], ...] = ()
 
 
 def _sample_path_at_time(
@@ -137,6 +145,7 @@ def _build_corridor_boxes(
                     dtype=np.float64,
                 ),
                 rgba=(0.32, 0.36, 0.42, 1.0),
+                obstacle_kind="wall",
             )
         )
 
@@ -153,30 +162,35 @@ def _build_corridor_boxes(
                         dtype=np.float64,
                     ),
                     rgba=(0.65, 0.42, 0.28, 1.0),
+                    obstacle_kind="pillar",
                 )
             )
 
     if enable_2_5d_layout:
-        # Optional 2.5D vertical-obstacle layout: overhead beam, low ceiling, and floor block.
+        # 2.5D vertical-obstacle layout: wall-to-wall overhead beam, floor block, low ceiling.
+        span_half_y = sc.corridor_half_width_m - 0.5 * sc.wall_thickness_m
         boxes.append(
             StaticBox(
                 center_m=np.array([4.0, 0.0, alt + 0.55], dtype=np.float64),
-                half_extents_m=np.array([0.25, 1.20, 0.35], dtype=np.float64),
+                half_extents_m=np.array([0.25, span_half_y, 0.35], dtype=np.float64),
                 rgba=(0.25, 0.55, 0.75, 1.0),
+                obstacle_kind="beam",
             )
         )
         boxes.append(
             StaticBox(
                 center_m=np.array([6.5, 0.0, 0.35], dtype=np.float64),
-                half_extents_m=np.array([0.30, 1.10, 0.35], dtype=np.float64),
+                half_extents_m=np.array([0.30, span_half_y, 0.35], dtype=np.float64),
                 rgba=(0.55, 0.60, 0.25, 1.0),
+                obstacle_kind="floor_block",
             )
         )
         boxes.append(
             StaticBox(
                 center_m=np.array([9.0, 0.0, alt + 0.45], dtype=np.float64),
-                half_extents_m=np.array([0.50, 1.30, 0.30], dtype=np.float64),
+                half_extents_m=np.array([0.50, span_half_y, 0.30], dtype=np.float64),
                 rgba=(0.25, 0.55, 0.75, 1.0),
+                obstacle_kind="low_ceiling",
             )
         )
 
@@ -303,18 +317,32 @@ def build_scenario(
     )
 
     streams = derive_trial_rngs(cfg.experiment.master_seed, seed, speed_mps)
-    enable_2_5d = bool(sc.enable_2_5d_layout or cfg.tier2.enable_2_5d)
+    sz_enabled = cfg.tier2.sz_enabled
+    enable_2_5d = bool(
+        scenario_type == "vertical_corridor" or sc.enable_2_5d_layout or sz_enabled
+    )
 
     static_boxes = _build_corridor_boxes(
         cfg=cfg,
         scenario_type=scenario_type,
         enable_2_5d_layout=enable_2_5d,
     )
-    footprints = tuple(
+    full_height_footprints = tuple(
         box.footprint_xy
         for box in static_boxes
-        if box.intersects_altitude(alt)
+        if box.is_full_height
     )
+    vertical_boxes = tuple(box for box in static_boxes if not box.is_full_height)
+    if sz_enabled:
+        # 2.5D obstacle split: only full-height walls/pillars enter (x, y); beams,
+        # low ceilings, and floor blocks are deferred exclusively to z(s).
+        footprints = full_height_footprints
+    else:
+        footprints = tuple(
+            box.footprint_xy
+            for box in static_boxes
+            if box.intersects_altitude(alt)
+        )
 
     if planned_waypoints_xy is None:
         waypoints = np.vstack([start_pos[0:2], goal_pos[0:2]])
@@ -352,6 +380,8 @@ def build_scenario(
         dynamic_spheres=tuple(threats),
         ground_targets=tuple(ground_targets),
         enable_2_5d_layout=enable_2_5d,
+        vertical_boxes=vertical_boxes,
+        full_height_footprints_xy=full_height_footprints,
     )
 
 
@@ -410,7 +440,7 @@ class ScenarioWorld:
     def true_dynamic_obstacles(
         self, sim_time_s: float
     ) -> tuple[tuple[np.ndarray, np.ndarray, float], ...]:
-        """Return ground-truth ``(pos_xy, vel_xy, radius)`` for launched spheres (for sense_teb)."""
+        """Return 3D ground-truth ``(pos_3d, vel_3d, radius)`` for launched spheres."""
         obstacles: list[tuple[np.ndarray, np.ndarray, float]] = []
         for sphere in self.spec.dynamic_spheres:
             if sim_time_s < sphere.launch_time_s:
@@ -419,12 +449,18 @@ class ScenarioWorld:
             pos_3d = sphere.start_pos_m + sphere.velocity_mps * dt
             obstacles.append(
                 (
-                    np.array(pos_3d[0:2], dtype=np.float64),
-                    np.array(sphere.velocity_mps[0:2], dtype=np.float64),
+                    np.array(pos_3d[0:3], dtype=np.float64),
+                    np.array(sphere.velocity_mps[0:3], dtype=np.float64),
                     float(sphere.radius_m),
                 )
             )
         return tuple(obstacles)
+
+    def true_dynamic_obstacles_3d(
+        self, sim_time_s: float
+    ) -> tuple[tuple[np.ndarray, np.ndarray, float], ...]:
+        """Backward-compatible alias for ``true_dynamic_obstacles`` returning 3D vectors."""
+        return self.true_dynamic_obstacles(sim_time_s)
 
 
 def spawn_scenario(client_id: int, spec: ScenarioSpec) -> ScenarioWorld:

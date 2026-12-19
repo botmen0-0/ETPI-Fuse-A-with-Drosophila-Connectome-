@@ -86,6 +86,7 @@ class _UltralyticsYoloRunner:
         from ultralytics import YOLO
 
         torch.set_num_threads(self._cfg.torch_num_threads)
+        cv2.setNumThreads(self._cfg.cv2_num_threads)
         self._model = YOLO(self._cfg.model_name)
 
     def warmup(self, sample_frame: np.ndarray) -> None:
@@ -218,9 +219,25 @@ class YoloScheduler:
 
     def warmup(self, sample_frame: np.ndarray) -> None:
         """Warm up the underlying detector outside timed simulation steps."""
+        cv2.setNumThreads(self._cfg.cv2_num_threads)
         warmup_fn = getattr(self._model_fn, "warmup", None)
         if callable(warmup_fn):
             warmup_fn(sample_frame)
+
+    def calibrate_median(self, sample_frame: np.ndarray, n_trials: int = 3) -> float:
+        """Run an untimed pre-trial calibration pass and freeze ``LatencyModel``'s median."""
+        if n_trials < 1:
+            raise ValueError(f"n_trials must be >= 1, got {n_trials}")
+        self.warmup(sample_frame)
+        samples_s: list[float] = []
+        for _ in range(n_trials):
+            t0_ns = time.perf_counter_ns()
+            self._model_fn(sample_frame)
+            elapsed_s = max(1e-9, (time.perf_counter_ns() - t0_ns) / 1_000_000_000.0)
+            samples_s.append(elapsed_s)
+        calibrated = float(np.median(samples_s))
+        self._latency_model.freeze_median(calibrated)
+        return calibrated
 
     def record_planner_cpu(self, sim_time_s: float, delta_planner_cpu_s: float) -> None:
         """Update the trailing 1-second planner CPU load tracker."""

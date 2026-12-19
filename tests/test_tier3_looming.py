@@ -68,3 +68,9 @@ def test_looming_off_center_sector_localization_and_budget() -> None:
     assert stats["count"] == 200.0
     assert stats["mean_ms"] < 2.0
     assert stats["p99_ms"] < 8.33
+
+    import cv2
+
+    cv2.setNumThreads(4)
+    Lplc2LoomingDetector(cfg.tier3, timing_registry=reg)
+    assert cv2.getNumThreads() == 1

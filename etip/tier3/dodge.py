@@ -52,6 +52,7 @@ class DodgeCommand:
     wake_interrupt: bool
     scheduler_discard_event: bool
     cooldown_blocked_dodge: bool
+    suppressed_by_ang_rate: bool = False
 
 
 class LoomingDodgeController:
@@ -76,6 +77,7 @@ class LoomingDodgeController:
         enabled: bool = True,
         timing_registry: TimingRegistry | None = None,
         on_trigger: Callable[[DodgeCommand], None] | None = None,
+        min_altitude_m: float | None = None,
     ) -> None:
         """Initialize reflex FSM parameters, optional timing registry, and trigger hook."""
         self._cfg = cfg
@@ -84,6 +86,10 @@ class LoomingDodgeController:
             timing_registry if timing_registry is not None else DEFAULT_TIMING_REGISTRY
         )
         self._on_trigger = on_trigger
+        self._min_altitude_m = max(
+            cfg.min_override_altitude_m,
+            0.0 if min_altitude_m is None else float(min_altitude_m),
+        )
 
         self._state = ReflexState.IDLE
         self._hold_start_time_s = 0.0
@@ -230,6 +236,39 @@ class LoomingDodgeController:
             rec.texture_var,
         )
 
+    def _inactive_command(
+        self,
+        *,
+        wake_interrupt: bool = False,
+        scheduler_discard_event: bool = False,
+        cooldown_blocked_dodge: bool = False,
+        suppressed_by_ang_rate: bool = False,
+    ) -> DodgeCommand:
+        """Build an inactive ``DodgeCommand`` with optional wake/suppression flags."""
+        return DodgeCommand(
+            state=self._state,
+            active=False,
+            triggered_this_step=False,
+            escalated_during_cooldown=False,
+            dodge_direction=None,
+            offset_xyz_m=np.zeros(3, dtype=np.float64),
+            override_target_m=None,
+            wake_interrupt=wake_interrupt,
+            scheduler_discard_event=scheduler_discard_event,
+            cooldown_blocked_dodge=cooldown_blocked_dodge,
+            suppressed_by_ang_rate=suppressed_by_ang_rate,
+        )
+
+    def _pitch_roll_suppressed(self, drone_ang_vel_rps: np.ndarray | None) -> bool:
+        """Return True when body pitch/roll rate exceeds configured gate threshold."""
+        if drone_ang_vel_rps is None or self._cfg.pitch_roll_gate_rps <= 0.0:
+            return False
+        ang = np.asarray(drone_ang_vel_rps, dtype=np.float64).ravel()
+        if ang.size < 2:
+            return False
+        pitch_roll_rate = math.hypot(float(ang[0]), float(ang[1]))
+        return pitch_roll_rate > self._cfg.pitch_roll_gate_rps
+
     def _enter_dodge(
         self,
         looming: LoomingResult,
@@ -248,7 +287,9 @@ class LoomingDodgeController:
         self._below_off_streak = 0
         self._latched_direction = direction
         self._latched_offset_m = offset_vec
-        self._latched_target_m = np.asarray(current_pos_m, dtype=np.float64).reshape(3) + offset_vec
+        target = np.asarray(current_pos_m, dtype=np.float64).reshape(3) + offset_vec
+        target[2] = max(self._min_altitude_m, float(target[2]))
+        self._latched_target_m = target
         self._trigger_count += 1
         if escalated:
             self._escalation_count += 1
@@ -344,6 +385,12 @@ class LoomingDodgeController:
 
             if self._state == ReflexState.COOLDOWN:
                 if looming.max_score > self.escalate_threshold:
+                    if self._pitch_roll_suppressed(drone_ang_vel_rps):
+                        _LOGGER.debug(
+                            "Suppressed Tier 3 cooldown escalation during rapid pitch/roll maneuver at t=%.4fs",
+                            sim_time_s,
+                        )
+                        return self._inactive_command(suppressed_by_ang_rate=True)
                     return self._enter_dodge(
                         looming=looming,
                         sim_time_s=sim_time_s,
@@ -355,34 +402,24 @@ class LoomingDodgeController:
                         escalated=True,
                     )
                 if looming.max_score > self.theta_on:
+                    if self._pitch_roll_suppressed(drone_ang_vel_rps):
+                        return self._inactive_command(suppressed_by_ang_rate=True)
                     # Cooldown blocks a new dodge, but NOT Tier 2 wakes.
-                    return DodgeCommand(
-                        state=self._state,
-                        active=False,
-                        triggered_this_step=False,
-                        escalated_during_cooldown=False,
-                        dodge_direction=None,
-                        offset_xyz_m=np.zeros(3, dtype=np.float64),
-                        override_target_m=None,
+                    return self._inactive_command(
                         wake_interrupt=True,
                         scheduler_discard_event=True,
                         cooldown_blocked_dodge=True,
                     )
-                return DodgeCommand(
-                    state=self._state,
-                    active=False,
-                    triggered_this_step=False,
-                    escalated_during_cooldown=False,
-                    dodge_direction=None,
-                    offset_xyz_m=np.zeros(3, dtype=np.float64),
-                    override_target_m=None,
-                    wake_interrupt=False,
-                    scheduler_discard_event=False,
-                    cooldown_blocked_dodge=False,
-                )
+                return self._inactive_command()
 
             # IDLE state
             if looming.max_score > self.theta_on:
+                if self._pitch_roll_suppressed(drone_ang_vel_rps):
+                    _LOGGER.debug(
+                        "Suppressed Tier 3 trigger during rapid pitch/roll maneuver at t=%.4fs",
+                        sim_time_s,
+                    )
+                    return self._inactive_command(suppressed_by_ang_rate=True)
                 return self._enter_dodge(
                     looming=looming,
                     sim_time_s=sim_time_s,
@@ -394,15 +431,4 @@ class LoomingDodgeController:
                     escalated=False,
                 )
 
-            return DodgeCommand(
-                state=ReflexState.IDLE,
-                active=False,
-                triggered_this_step=False,
-                escalated_during_cooldown=False,
-                dodge_direction=None,
-                offset_xyz_m=np.zeros(3, dtype=np.float64),
-                override_target_m=None,
-                wake_interrupt=False,
-                scheduler_discard_event=False,
-                cooldown_blocked_dodge=False,
-            )
+            return self._inactive_command()
