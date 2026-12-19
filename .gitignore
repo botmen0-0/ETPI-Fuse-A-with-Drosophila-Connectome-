@@ -1,14 +1,39 @@
+# Model weights
 *.pt
+*.pth
+*.onnx
+
+# Large media & demo recordings
 *.mp4
 *.avi
+*.mkv
+*.mov
+*.webm
+*.gif
+
+# Simulation outputs & logs (keep out of git history)
 logs/
 results/
 third_party/
+
+# Python virtual & conda environments
 .venv/
+venv/
+env/
+.conda/
+.env/
+
+# Python bytecode & tool caches
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 dist/
 build/
+
+# IDE metadata
 .vscode/
+.idea/
