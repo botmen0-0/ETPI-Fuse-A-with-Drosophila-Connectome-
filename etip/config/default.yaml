@@ -70,7 +70,7 @@ tier2:
   sz_weight_smooth: 4.5
 
 dodge:
-  theta_on: 1.42                # Looming reflex trigger threshold (zero-false-trigger in ProposedMode)
+  theta_on: 0.80                # Looming reflex trigger threshold (zero-false-trigger with temporal surge)
   theta_off_ratio: 0.60         # Hysteresis release ratio relative to theta_on
   offset_m: 0.80                # Lateral/escape dodge offset magnitude
   t_hold_s: 0.30                # Hold duration once reflex triggers
@@ -94,13 +94,17 @@ tier3:
   dis_gd_iterations: 3          # Gradient-descent iterations per DIS pyramid level
   dis_spatial_propagation: true # Spatial flow propagation preserves sharp synthetic & looming margins
   dis_use_mean_normalization: false # Skip per-patch mean normalization pass for speed
-  pooling_mode: "patch_top_k"   # Localized RF pooling ("mean", "patch_top_k", or "top_fraction")
+  pooling_mode: "mean"          # Localized RF pooling ("mean", "patch_top_k", or "top_fraction")
   patch_size: 10                # Local patch side length (10x10 px patches on 120x90 -> 12x9 grid)
   patch_top_k: 2                # Top-k localized patches averaged per cardinal sector
   top_k_fraction: 0.06          # Top pixel fraction per sector when pooling_mode="top_fraction"
   min_support_pixels: 6         # Minimum support pixels per sector when pooling_mode="top_fraction"
   gaussian_weight_sigma_x: 0.45 # Central horizontal Gaussian weight sigma in [-1, 1] (0.0 disables)
   gaussian_weight_sigma_y: 0.45 # Central vertical Gaussian weight sigma in [-1, 1] (0.0 disables)
+  surge_ema_decay: 0.75         # EMA baseline decay in [0, 1); 0.0 disables temporal surge
+  surge_alpha: 1.00             # Multiplier on prior EMA baseline before surge subtraction
+  surge_gain: 1.50              # Gain applied to positive temporal surge max(0, raw - alpha*ema)
+  surge_min_raw: 0.22           # Minimum raw score floor required to amplify temporal surge
 
 sense_teb:
   fov_deg: 120.0

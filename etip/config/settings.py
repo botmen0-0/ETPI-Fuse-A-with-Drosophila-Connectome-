@@ -341,6 +341,10 @@ class Tier3Config:
     min_support_pixels: int = 4
     gaussian_weight_sigma_x: float = 0.45
     gaussian_weight_sigma_y: float = 0.65
+    surge_ema_decay: float = 0.0
+    surge_alpha: float = 1.0
+    surge_gain: float = 0.0
+    surge_min_raw: float = 0.0
 
     def __post_init__(self) -> None:
         sectors = _require_positive_int("tier3.num_sectors", self.num_sectors)
@@ -380,6 +384,14 @@ class Tier3Config:
         _require_non_negative_float(
             "tier3.gaussian_weight_sigma_y", self.gaussian_weight_sigma_y
         )
+        decay = _require_non_negative_float("tier3.surge_ema_decay", self.surge_ema_decay)
+        if decay >= 1.0:
+            raise ConfigValidationError(
+                f"tier3.surge_ema_decay must be in [0, 1), got {decay}"
+            )
+        _require_non_negative_float("tier3.surge_alpha", self.surge_alpha)
+        _require_non_negative_float("tier3.surge_gain", self.surge_gain)
+        _require_non_negative_float("tier3.surge_min_raw", self.surge_min_raw)
 
 
 @dataclass(frozen=True)

@@ -87,6 +87,7 @@ class Lplc2LoomingDetector:
         self._patch_crop_h: int = 1
         self._patch_crop_w: int = 1
         self._patch_sector_indices: tuple[np.ndarray, ...] = ()
+        self._sector_ema: dict[str, float] = {name: 0.0 for name in SECTOR_NAMES}
         self._frame_times_ns: list[int] = []
         if frame_shape_hw is not None:
             h, w = int(frame_shape_hw[0]), int(frame_shape_hw[1])
@@ -97,6 +98,8 @@ class Lplc2LoomingDetector:
         """Reset previous-frame history and timing telemetry for a new episode."""
         self._has_prev = False
         self._frame_times_ns.clear()
+        for name in SECTOR_NAMES:
+            self._sector_ema[name] = 0.0
 
     def _allocate_for_shape(self, height: int, width: int) -> None:
         """Preallocate all working buffers and radial sector templates once per resolution."""
@@ -181,6 +184,8 @@ class Lplc2LoomingDetector:
             np.flatnonzero(pm.ravel()) for pm in p_masks
         )
         self._has_prev = False
+        for name in SECTOR_NAMES:
+            self._sector_ema[name] = 0.0
 
     def _preprocess(self, frame: np.ndarray) -> None:
         """Ensure 2D grayscale, apply optional light blur, and update reusable buffers."""
@@ -266,9 +271,12 @@ class Lplc2LoomingDetector:
                 v = self._flow_f32[..., 1]
 
                 if self._cfg.pan_suppression:
-                    # Median global flow rejects one-sided flat-surface DIS outliers.
-                    pan_u = np.float32(np.median(u))
-                    pan_v = np.float32(np.median(v))
+                    # O(N) quickselect median rejects one-sided flat-surface DIS outliers.
+                    u_flat = u.ravel()
+                    v_flat = v.ravel()
+                    mid_idx = u_flat.size // 2
+                    pan_u = np.float32(np.partition(u_flat, mid_idx)[mid_idx])
+                    pan_v = np.float32(np.partition(v_flat, mid_idx)[mid_idx])
                     np.subtract(u, pan_u, out=self._u_rel_f32)
                     np.subtract(v, pan_v, out=self._v_rel_f32)
                 else:
@@ -286,6 +294,19 @@ class Lplc2LoomingDetector:
                     self._proj_f32 *= self._gaussian_mask_f32
 
                 sector_scores = self._pool_sector_scores()
+                if self._cfg.surge_gain > 0.0 and self._cfg.surge_ema_decay > 0.0:
+                    decay = float(self._cfg.surge_ema_decay)
+                    alpha = float(self._cfg.surge_alpha)
+                    gain = float(self._cfg.surge_gain)
+                    min_raw = float(self._cfg.surge_min_raw)
+                    boosted_scores: dict[str, float] = {}
+                    for name in SECTOR_NAMES:
+                        raw = float(sector_scores[name])
+                        prev_ema = self._sector_ema[name]
+                        surge = max(0.0, raw - alpha * prev_ema) if raw >= min_raw else 0.0
+                        boosted_scores[name] = raw + gain * surge
+                        self._sector_ema[name] = decay * prev_ema + (1.0 - decay) * raw
+                    sector_scores = boosted_scores
 
                 strongest_sector = max(SECTOR_NAMES, key=lambda s: sector_scores[s])
                 max_score = sector_scores[strongest_sector]

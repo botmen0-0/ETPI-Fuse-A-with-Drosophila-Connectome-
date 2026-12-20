@@ -49,12 +49,13 @@ def test_looming_off_center_sector_localization_and_budget() -> None:
 
     cfg = load_config()
     reg = TimingRegistry()
-    # Test pure geometric sector localization with pooling_mode="mean" and Gaussian mask disabled.
+    # Test pure geometric sector localization with spatial/temporal filters disabled.
     unmasked_cfg = replace(
         cfg.tier3,
         pooling_mode="mean",
         gaussian_weight_sigma_x=0.0,
         gaussian_weight_sigma_y=0.0,
+        surge_gain=0.0,
     )
     detector_unmasked = Lplc2LoomingDetector(unmasked_cfg, timing_registry=reg)
     h, w = cfg.sim.forward_cam_height, cfg.sim.forward_cam_width
@@ -136,3 +137,29 @@ def test_looming_small_localized_patch_vs_negatives() -> None:
     top_exp = max(r.max_score for r in run_sequence(det_top, small_center, dt_s=dt_s)[1:])
     top_pan = max(r.max_score for r in run_sequence(det_top, uniform_pan, dt_s=dt_s)[1:])
     assert top_exp > 5.0 * max(top_pan, 1e-6)
+
+
+def test_looming_temporal_surge_amplification() -> None:
+    """Temporal surge boosts sudden expanding threats over the un-boosted raw score."""
+    from dataclasses import replace
+
+    cfg = load_config()
+    h, w = cfg.sim.forward_cam_height, cfg.sim.forward_cam_width
+    dt_s = 1.0 / cfg.sim.forward_cam_hz
+    frames = [make_disc_frame(h, w, float(r), center_xy=(w * 0.55, h * 0.5)) for r in np.linspace(5.0, 12.0, 8)]
+
+    raw_cfg = replace(cfg.tier3, pooling_mode="mean", surge_ema_decay=0.0, surge_gain=0.0)
+    surge_cfg = replace(
+        cfg.tier3,
+        pooling_mode="mean",
+        surge_ema_decay=0.75,
+        surge_alpha=1.0,
+        surge_gain=1.5,
+        surge_min_raw=0.05,
+    )
+    det_raw = Lplc2LoomingDetector(raw_cfg, timing_registry=TimingRegistry())
+    det_surge = Lplc2LoomingDetector(surge_cfg, timing_registry=TimingRegistry())
+
+    raw_peak = max(r.max_score for r in run_sequence(det_raw, frames, dt_s=dt_s)[1:])
+    surge_peak = max(r.max_score for r in run_sequence(det_surge, frames, dt_s=dt_s)[1:])
+    assert surge_peak > raw_peak * 1.25
