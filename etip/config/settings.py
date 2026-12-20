@@ -92,9 +92,9 @@ class SimConfig:
             )
         _require_positive_int("sim.forward_cam_width", self.forward_cam_width)
         _require_positive_int("sim.forward_cam_height", self.forward_cam_height)
-        if not (64 <= self.forward_cam_width <= 128 and 48 <= self.forward_cam_height <= 96):
+        if not (64 <= self.forward_cam_width <= 160 and 48 <= self.forward_cam_height <= 120):
             raise ConfigValidationError(
-                "sim.forward_cam_width/height must lie within 64x48..128x96, "
+                "sim.forward_cam_width/height must lie within 64x48..160x120, "
                 f"got {self.forward_cam_width}x{self.forward_cam_height}"
             )
         fov_fwd = _require_positive_float("sim.forward_cam_fov_deg", self.forward_cam_fov_deg)
@@ -283,7 +283,7 @@ class DodgeConfig:
     false_trigger_ang_rate_rps: float
     false_trigger_texture_var: float
     min_override_altitude_m: float = 0.40
-    pitch_roll_gate_rps: float = 0.65
+    pitch_roll_gate_rps: float = 1.65
 
     def __post_init__(self) -> None:
         _require_positive_float("dodge.theta_on", self.theta_on)
@@ -330,6 +330,17 @@ class Tier3Config:
     blur_kernel_size: int
     flow_downsample: int
     pan_suppression: bool
+    dis_finest_scale: int = 2
+    dis_gd_iterations: int = 3
+    dis_spatial_propagation: bool = True
+    dis_use_mean_normalization: bool = False
+    pooling_mode: str = "patch_top_k"
+    patch_size: int = 5
+    patch_top_k: int = 4
+    top_k_fraction: float = 0.06
+    min_support_pixels: int = 4
+    gaussian_weight_sigma_x: float = 0.45
+    gaussian_weight_sigma_y: float = 0.65
 
     def __post_init__(self) -> None:
         sectors = _require_positive_int("tier3.num_sectors", self.num_sectors)
@@ -346,6 +357,29 @@ class Tier3Config:
             )
         _require_positive_int("tier3.flow_downsample", self.flow_downsample)
         _require_bool("tier3.pan_suppression", self.pan_suppression)
+        _require_non_negative_int("tier3.dis_finest_scale", self.dis_finest_scale)
+        _require_positive_int("tier3.dis_gd_iterations", self.dis_gd_iterations)
+        _require_bool("tier3.dis_spatial_propagation", self.dis_spatial_propagation)
+        _require_bool("tier3.dis_use_mean_normalization", self.dis_use_mean_normalization)
+        pm = _require_non_empty_str("tier3.pooling_mode", self.pooling_mode)
+        if pm not in {"patch_top_k", "top_fraction", "mean"}:
+            raise ConfigValidationError(
+                f"tier3.pooling_mode must be 'patch_top_k', 'top_fraction', or 'mean', got {pm!r}"
+            )
+        _require_positive_int("tier3.patch_size", self.patch_size)
+        _require_positive_int("tier3.patch_top_k", self.patch_top_k)
+        frac = _require_positive_float("tier3.top_k_fraction", self.top_k_fraction)
+        if frac > 1.0:
+            raise ConfigValidationError(
+                f"tier3.top_k_fraction must be in (0, 1], got {frac}"
+            )
+        _require_positive_int("tier3.min_support_pixels", self.min_support_pixels)
+        _require_non_negative_float(
+            "tier3.gaussian_weight_sigma_x", self.gaussian_weight_sigma_x
+        )
+        _require_non_negative_float(
+            "tier3.gaussian_weight_sigma_y", self.gaussian_weight_sigma_y
+        )
 
 
 @dataclass(frozen=True)
@@ -402,7 +436,15 @@ class YoloConfig:
         conf = _require_non_negative_float("yolo.conf_threshold", self.conf_threshold)
         if conf > 1.0:
             raise ConfigValidationError(f"yolo.conf_threshold must be <= 1.0, got {conf}")
-        _require_non_empty_str("yolo.device", self.device)
+        dev = _require_non_empty_str("yolo.device", self.device).lower()
+        if dev not in {"auto", "cpu", "cuda"} and not (
+            dev.startswith("cuda:") and dev[5:].isdigit()
+        ):
+            raise ConfigValidationError(
+                "yolo.device must be 'auto', 'cpu', 'cuda', or 'cuda:<index>', "
+                f"got {self.device!r}"
+            )
+        object.__setattr__(self, "device", dev)
         _require_positive_int("yolo.torch_num_threads", self.torch_num_threads)
         _require_positive_int("yolo.cv2_num_threads", self.cv2_num_threads)
         max_load = _require_positive_float("yolo.max_planner_load", self.max_planner_load)
@@ -490,6 +532,7 @@ class ScenarioConfig:
     num_dynamic_threats: int
     num_ground_targets: int
     enable_2_5d_layout: bool
+    dynamic_launch_max_bearing_deg: float = 35.0
 
     def __post_init__(self) -> None:
         _require_positive_float("scenario.corridor_length_m", self.corridor_length_m)
@@ -500,6 +543,14 @@ class ScenarioConfig:
         _require_non_negative_int("scenario.num_pillars", self.num_pillars)
         _require_positive_float("scenario.dynamic_sphere_radius_m", self.dynamic_sphere_radius_m)
         _require_positive_float("scenario.warning_distance_m", self.warning_distance_m)
+        max_bearing = _require_positive_float(
+            "scenario.dynamic_launch_max_bearing_deg",
+            self.dynamic_launch_max_bearing_deg,
+        )
+        if max_bearing > 180.0:
+            raise ConfigValidationError(
+                f"scenario.dynamic_launch_max_bearing_deg must be <= 180.0, got {max_bearing}"
+            )
         t_min = _require_non_negative_float("scenario.launch_t_min_s", self.launch_t_min_s)
         t_max = _require_positive_float("scenario.launch_t_max_s", self.launch_t_max_s)
         if t_max < t_min:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from etip.config.settings import load_config
@@ -55,9 +57,15 @@ def test_teb_bends_away_from_moving_obstacle_and_meets_budget() -> None:
     """With a moving obstacle predicted via sense_teb.predict(), TEB bends and solves < 50 ms."""
     cfg = load_config()
     reg = TimingRegistry()
+    # Crossing geometry (y0=-1.6m, vy=1.8m/s) intercepts at x=2.2m around 3.0 m/s cruise speed.
+    drone_cfg = replace(
+        cfg.drone,
+        max_speed_mps=max(3.0, cfg.drone.max_speed_mps),
+        safety_margin_m=max(0.25, cfg.drone.safety_margin_m),
+    )
     planner = TebLocalPlanner(
         tier2_cfg=cfg.tier2,
-        drone_cfg=cfg.drone,
+        drone_cfg=drone_cfg,
         flight_altitude_m=cfg.sim.flight_altitude_m,
         timing_registry=reg,
         predict_fn=predict,

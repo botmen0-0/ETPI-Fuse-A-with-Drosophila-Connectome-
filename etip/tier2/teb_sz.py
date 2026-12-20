@@ -189,7 +189,7 @@ class Teb25DProfilePlanner:
             if self._drone_cfg is not None
             else self._cfg.vertical_clearance_m
         )
-        pref_clr = hard_clr + 1.8 * self._cfg.extra_clearance_m
+        pref_clr = hard_clr + min(0.18, 1.8 * self._cfg.extra_clearance_m)
         horiz_guard = hard_clr + 1.2 * self._cfg.extra_clearance_m
 
         z_lo_hard = np.full(n, self._cfg.sz_min_altitude_m, dtype=np.float64)
@@ -206,11 +206,16 @@ class Teb25DProfilePlanner:
                     sample_points.append((px + alpha * (nx - px), py + alpha * (ny - py)))
 
             for obs in vertical_obstacles:
+                hg_obs = (
+                    max(horiz_guard, 0.72)
+                    if obs.obstacle_kind in {"beam", "low_ceiling"}
+                    else horiz_guard
+                )
                 d_xy = min(
                     _xy_distance_to_box(sx, sy, obs.center_m, obs.half_extents_m)
                     for sx, sy in sample_points
                 )
-                if d_xy > horiz_guard:
+                if d_xy > hg_obs:
                     continue
 
                 obs_z_min = obs.z_min_m
@@ -233,7 +238,15 @@ class Teb25DProfilePlanner:
                 else:
                     go_under = False
 
-                affected = (i, i + 1) if (i < n - 1 and _xy_distance_to_box(px, py, obs.center_m, obs.half_extents_m) > horiz_guard) else (i,)
+                affected = (
+                    (i, i + 1)
+                    if (
+                        i < n - 1
+                        and _xy_distance_to_box(px, py, obs.center_m, obs.half_extents_m)
+                        > hg_obs
+                    )
+                    else (i,)
+                )
                 for idx_k in affected:
                     if go_under:
                         z_hi_hard[idx_k] = min(z_hi_hard[idx_k], under_hi_hard)

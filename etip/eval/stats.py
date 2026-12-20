@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import binomtest, wilcoxon
+from scipy.stats import binomtest, rankdata, wilcoxon
 from statsmodels.stats.contingency_tables import mcnemar
 from statsmodels.stats.multitest import multipletests
 from statsmodels.stats.proportion import proportion_confint
@@ -26,6 +26,7 @@ CONTINUOUS_TABLE_METRICS: tuple[tuple[str, str], ...] = (
     ("discard_rate", "Discard Rate"),
     ("rtf", "RTF"),
     ("num_tier2_wakes", "Wake-ups"),
+    ("path_recovery_rmse_m", "Path Recovery RMSE"),
 )
 
 
@@ -125,6 +126,11 @@ class PairedComparison:
     rejected_at_alpha: bool = False
     identical_pairs: bool = False
     discordant_counts: dict[str, int] | None = None
+    rank_biserial_r: float | None = None
+    odds_ratio: float | None = None
+    cohens_g: float | None = None
+    effect_size_name: str = ""
+    effect_size: float | None = None
     note: str = ""
 
 
@@ -421,8 +427,15 @@ def mcnemar_comparison(
             hypothesis_label=hypothesis_label,
             identical_pairs=True,
             discordant_counts=counts,
+            odds_ratio=1.0,
+            cohens_g=0.0,
+            effect_size_name="cohens_g",
+            effect_size=0.0,
             note="All paired binary outcomes are identical (0 discordant pairs).",
         )
+
+    odds_ratio = float("inf") if n01 == 0 else float(n10) / float(n01)
+    cohens_g = (float(n10) / float(n_disc)) - 0.5
 
     if n_disc < exact_threshold or alternative != "two-sided":
         binom_res = binomtest(k=n10, n=n_disc, p=0.5, alternative=alternative)
@@ -452,6 +465,10 @@ def mcnemar_comparison(
         hypothesis_label=hypothesis_label,
         identical_pairs=False,
         discordant_counts=counts,
+        odds_ratio=odds_ratio,
+        cohens_g=cohens_g,
+        effect_size_name="cohens_g",
+        effect_size=cohens_g,
     )
 
 
@@ -493,6 +510,9 @@ def paired_comparison(
             hypothesis_id=hypothesis_id,
             hypothesis_label=hypothesis_label,
             identical_pairs=True,
+            rank_biserial_r=0.0,
+            effect_size_name="rank_biserial_r",
+            effect_size=0.0,
             note="No matched pairs with finite observations.",
         )
 
@@ -502,7 +522,9 @@ def paired_comparison(
     med_diff = float(np.median(diffs))
     mean_diff = float(np.mean(diffs))
 
-    if bool(np.all(np.isclose(diffs, 0.0, atol=1e-12, rtol=0.0))):
+    nz_mask = np.abs(diffs) > 1e-12
+    nz_diffs = diffs[nz_mask]
+    if nz_diffs.size == 0:
         return PairedComparison(
             metric_name=metric_name,
             mode_a=mode_a,
@@ -518,8 +540,17 @@ def paired_comparison(
             hypothesis_id=hypothesis_id,
             hypothesis_label=hypothesis_label,
             identical_pairs=True,
+            rank_biserial_r=0.0,
+            effect_size_name="rank_biserial_r",
+            effect_size=0.0,
             note="All paired differences are zero; Wilcoxon signed-rank skipped safely.",
         )
+
+    ranks = rankdata(np.abs(nz_diffs), method="average")
+    w_plus = float(np.sum(ranks[nz_diffs > 0.0]))
+    w_minus = float(np.sum(ranks[nz_diffs < 0.0]))
+    w_total = w_plus + w_minus
+    rank_biserial_r = ((w_plus - w_minus) / w_total) if w_total > 0.0 else 0.0
 
     w_res = wilcoxon(arr_a, arr_b, zero_method="wilcox", alternative=alternative)
     return PairedComparison(
@@ -537,6 +568,9 @@ def paired_comparison(
         hypothesis_id=hypothesis_id,
         hypothesis_label=hypothesis_label,
         identical_pairs=False,
+        rank_biserial_r=rank_biserial_r,
+        effect_size_name="rank_biserial_r",
+        effect_size=rank_biserial_r,
     )
 
 
@@ -575,6 +609,11 @@ def apply_holm_correction(
             rejected_at_alpha=bool(rejected[pos]),
             identical_pairs=orig.identical_pairs,
             discordant_counts=orig.discordant_counts,
+            rank_biserial_r=orig.rank_biserial_r,
+            odds_ratio=orig.odds_ratio,
+            cohens_g=orig.cohens_g,
+            effect_size_name=orig.effect_size_name,
+            effect_size=orig.effect_size,
             note=orig.note,
         )
     return updated
@@ -717,6 +756,11 @@ def comparisons_to_dataframe(comparisons: Sequence[PairedComparison]) -> pd.Data
                 "n10": counts.get("n10"),
                 "n01": counts.get("n01"),
                 "n00": counts.get("n00"),
+                "effect_size_name": c.effect_size_name,
+                "effect_size": c.effect_size,
+                "rank_biserial_r": c.rank_biserial_r,
+                "odds_ratio": c.odds_ratio,
+                "cohens_g": c.cohens_g,
                 "note": c.note,
             }
         )

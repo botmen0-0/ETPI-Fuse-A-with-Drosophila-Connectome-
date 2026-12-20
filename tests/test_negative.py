@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import re
 
 import numpy as np
 import pytest
@@ -55,6 +56,15 @@ def test_negative_bad_config_values(tmp_path: Path) -> None:
     bad_dist.write_text(base_text.replace('latency_dist: "lognormal"', 'latency_dist: "cauchy"'), encoding="utf-8")
     with pytest.raises(ValueError, match="yolo.latency_dist"):
         load_config(bad_dist)
+
+    # Unknown yolo.device
+    bad_dev = tmp_path / "bad_dev.yaml"
+    bad_dev.write_text(
+        re.sub(r'device:\s*"[^"]+"', 'device: "tpu:0"', base_text, count=1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="yolo.device"):
+        load_config(bad_dev)
 
 
 def test_negative_missing_model_weights(tmp_path: Path) -> None:

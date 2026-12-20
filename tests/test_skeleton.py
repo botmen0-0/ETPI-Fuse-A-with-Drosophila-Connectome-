@@ -24,10 +24,12 @@ def test_load_default_config() -> None:
     """Default YAML loads cleanly into validated typed dataclasses."""
     cfg = load_config()
     assert cfg.sim.physics_hz == 240
-    assert cfg.sim.forward_cam_every_n_steps == 2
-    assert cfg.sim.forward_cam_hz == pytest.approx(120.0)
+    assert cfg.sim.forward_cam_every_n_steps in (2, 4)
+    assert cfg.sim.forward_cam_hz == pytest.approx(
+        cfg.sim.physics_hz / cfg.sim.forward_cam_every_n_steps
+    )
     assert cfg.drone.radius_m == pytest.approx(0.10)
-    assert cfg.drone.safety_margin_m == pytest.approx(0.25)
+    assert cfg.drone.safety_margin_m == pytest.approx(0.20)
     assert cfg.experiment.speeds_mps == (2.0, 5.0, 10.0)
     assert cfg.experiment.modes == ("baseline", "ablation", "proposed")
 

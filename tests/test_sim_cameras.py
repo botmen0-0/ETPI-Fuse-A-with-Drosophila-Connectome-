@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
 from etip.config.settings import load_config
+from etip.sim.cameras import DownwardRgbCamera
 from etip.sim.env import EtipSimEnv, TargetCommand
 
 
@@ -54,3 +57,44 @@ def test_sim_env_step_clock_and_camera_ticks() -> None:
         assert env.sim_time == pytest.approx(1.0)
         assert abs(state.position_m[2] - cfg.sim.flight_altitude_m) < 0.25
         assert np.linalg.norm(state.position_m[0:2]) < 0.25
+
+
+def test_downward_camera_uses_oblique_forward_pitch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Oblique YOLO camera aims ~35 deg down along drone yaw using world +Z up vector."""
+    import pybullet as p
+
+    cfg = load_config()
+    cam = DownwardRgbCamera(cfg.sim)
+    captured: dict[str, object] = {}
+
+    def _fake_view_matrix(
+        cameraEyePosition: list[float],
+        cameraTargetPosition: list[float],
+        cameraUpVector: list[float],
+        physicsClientId: int = 0,
+    ) -> list[float]:
+        captured["eye"] = cameraEyePosition
+        captured["target"] = cameraTargetPosition
+        captured["up"] = cameraUpVector
+        return [0.0] * 16
+
+    def _fake_cam_image(width: int, height: int, **kwargs: object):
+        rgba = np.zeros((height, width, 4), dtype=np.uint8)
+        return width, height, rgba, None, None
+
+    monkeypatch.setattr(p, "computeViewMatrix", _fake_view_matrix)
+    monkeypatch.setattr(p, "getCameraImage", _fake_cam_image)
+
+    pos = np.array([1.0, 2.0, 1.0], dtype=np.float64)
+    yaw = math.radians(30.0)
+    frame = cam.capture(client_id=0, position_m=pos, rpy_rad=np.array([0.0, 0.0, yaw]))
+
+    assert frame.shape == (cfg.sim.downward_cam_height, cfg.sim.downward_cam_width, 3)
+    eye = np.asarray(captured["eye"], dtype=np.float64)
+    target = np.asarray(captured["target"], dtype=np.float64)
+    delta = target - eye
+    horiz_dist = float(math.hypot(delta[0], delta[1]))
+    pitch_deg = math.degrees(math.atan2(-delta[2], horiz_dist))
+    assert math.isclose(pitch_deg, 35.0, abs_tol=0.1)
+    assert np.allclose(delta[0:2] / horiz_dist, [math.cos(yaw), math.sin(yaw)], atol=1e-6)
+    assert captured["up"] == [0.0, 0.0, 1.0]

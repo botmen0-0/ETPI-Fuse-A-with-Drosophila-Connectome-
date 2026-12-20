@@ -168,7 +168,11 @@ class BaseNavigationMode(ABC):
         )
 
         self._tier3_detector: Lplc2LoomingDetector | None = (
-            Lplc2LoomingDetector(cfg.tier3, timing_registry=self._timing_registry)
+            Lplc2LoomingDetector(
+                cfg.tier3,
+                timing_registry=self._timing_registry,
+                frame_shape_hw=(cfg.sim.forward_cam_height, cfg.sim.forward_cam_width),
+            )
             if self.flags.tier3_enabled
             else None
         )
@@ -647,9 +651,21 @@ class _DutyCycledNavigationMode(BaseNavigationMode):
             self._wake_timestamps_s.append(float(sim_time_s))
 
         if dodge_active and dodge_cmd is not None and dodge_cmd.override_target_m is not None:
+            delta = dodge_cmd.override_target_m - state.position_m
+            dist = float(np.linalg.norm(delta))
+            dodge_vel = np.zeros(3, dtype=np.float64)
+            if dist > 0.05:
+                escape_speed = min(
+                    max(
+                        self._cfg.drone.max_speed_mps,
+                        self._cfg.dodge.offset_m / max(self._cfg.dodge.t_hold_s, 0.15),
+                    ),
+                    dist / 0.15,
+                )
+                dodge_vel = (delta / dist) * escape_speed
             target_cmd = TargetCommand(
                 position_m=dodge_cmd.override_target_m.copy(),
-                velocity_mps=np.zeros(3, dtype=np.float64),
+                velocity_mps=dodge_vel,
             )
         else:
             target_cmd = self._waypoint_to_cmd(sm_dec.command_waypoint, state.position_m)

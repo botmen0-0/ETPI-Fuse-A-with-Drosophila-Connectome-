@@ -100,6 +100,8 @@ def _draw_demo_side_window(
     latest_dets: Sequence[YoloDetection],
     latest_down_frame: np.ndarray | None,
     sim_time_s: float,
+    wake_latch_active: bool = False,
+    dodge_latch_active: bool = False,
 ) -> None:
     """Render live 2D map, mode state, dodge markers, and YOLO labels in an OpenCV window."""
     panel = np.full((520, 680, 3), 245, dtype=np.uint8)
@@ -118,6 +120,18 @@ def _draw_demo_side_window(
         p1 = to_px((bx1, by0))
         cv2.rectangle(panel, p0, p1, (80, 80, 80), -1)
 
+    if len(global_path_xy) == 0:
+        cv2.putText(
+            panel,
+            "No 2D A* path (2D blocked - pass --enable-2-5d for vertical_corridor)",
+            (ox + 12, oy + 26),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (0, 80, 200),
+            1,
+            cv2.LINE_AA,
+        )
+
     for i in range(len(global_path_xy) - 1):
         cv2.line(panel, to_px(global_path_xy[i]), to_px(global_path_xy[i + 1]), (200, 140, 40), 1)
     for i in range(max(0, len(traj_xy) - 1)):
@@ -126,13 +140,51 @@ def _draw_demo_side_window(
         cv2.circle(panel, to_px(traj_xy[-1]), 5, (0, 0, 220), -1)
 
     status_y = 275
-    state_label = "DODGE" if m_out.dodge_active else ("SLEEP" if m_out.is_sleeping else "WAKE")
+    is_dodge_display = bool(m_out.dodge_active or dodge_latch_active)
+    is_active_display = bool((not m_out.is_sleeping) or m_out.teb_ran or wake_latch_active)
+    if is_dodge_display:
+        state_label = "DODGE"
+        badge_bg = (0, 60, 225)
+        badge_fg = (255, 255, 255)
+    elif is_active_display:
+        state_label = "ACTIVE (TEB)"
+        badge_bg = (35, 160, 45)
+        badge_fg = (255, 255, 255)
+    else:
+        state_label = "SLEEP"
+        badge_bg = (220, 225, 230)
+        badge_fg = (40, 40, 40)
+
+    cv2.putText(
+        panel,
+        f"Mode: {mode_name.upper()} | t={sim_time_s:.2f}s",
+        (20, status_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (30, 30, 30),
+        1,
+        cv2.LINE_AA,
+    )
+    badge_x0, badge_y0 = 330, status_y - 19
+    badge_text = f"State: {state_label}"
+    (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    cv2.rectangle(panel, (badge_x0, badge_y0), (badge_x0 + tw + 16, status_y + 7), badge_bg, -1)
+    cv2.putText(
+        panel,
+        badge_text,
+        (badge_x0 + 8, status_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        badge_fg,
+        2 if (is_dodge_display or is_active_display) else 1,
+        cv2.LINE_AA,
+    )
+
     lines = [
-        f"Mode: {mode_name.upper()} | State: {state_label} | t={sim_time_s:.2f}s",
         f"Sleep left est: {m_out.expected_remaining_sleep_s:.2f}s | Dodges: {dodge_count}",
         f"Latest YOLO labels: {', '.join(f'{d.class_name}({d.confidence:.2f})' for d in latest_dets[:4]) or 'none'}",
     ]
-    for idx, line in enumerate(lines):
+    for idx, line in enumerate(lines, start=1):
         cv2.putText(
             panel,
             line,
@@ -202,7 +254,7 @@ def run_trial(
     pre_astar = AStarPlanner(occ_grid, effective_cfg.tier1)
     pre_path = pre_astar.replan_from(base_spec.start_pos_m, base_spec.goal_pos_m)
     planned_wps = pre_path.waypoints_xy_m if pre_path.success else None
-    nominal_drone_speed = min(1.5, effective_cfg.drone.max_speed_mps)
+    nominal_drone_speed = min(1.8, effective_cfg.drone.max_speed_mps)
 
     spec = build_scenario(
         scenario_type=scenario_name,
@@ -256,6 +308,14 @@ def run_trial(
         yolo_sched.warmup(env.get_downward_frame())
         wall_start_ns = time.perf_counter_ns()
         nav_mode.reset()
+        if effective_cfg.sim.gui:
+            p.resetDebugVisualizerCamera(
+                cameraDistance=2.2,
+                cameraYaw=-90.0,
+                cameraPitch=-25.0,
+                cameraTargetPosition=state.position_m.tolist(),
+                physicsClientId=env.client_id,
+            )
 
         trajectory_log.append(
             (
@@ -267,17 +327,31 @@ def run_trial(
         )
         trajectory_xy.append((float(state.position_m[0]), float(state.position_m[1])))
 
+        _demo_latch_s = 0.45
+        wake_latch_until_s = -1.0
+        dodge_latch_until_s = -1.0
+
         prev_planner_s = reg.total_s("planner") + reg.total_s("z_profile")
         m_out = nav_mode.plan_step(state, env.sim_time, dynamic_threat_active=False)
         yolo_sched.record_planner_cpu(
             env.sim_time,
             (reg.total_s("planner") + reg.total_s("z_profile")) - prev_planner_s,
         )
+        if demo and (m_out.teb_ran or m_out.wake_reason is not None):
+            wake_latch_until_s = state.sim_time_s + _demo_latch_s
 
         for step_idx in range(max_steps):
             prev_pos = state.position_m.copy()
             state = env.step(m_out.target_cmd)
             world.step(state.sim_time_s)
+            if effective_cfg.sim.gui and step_idx % 6 == 0:
+                p.resetDebugVisualizerCamera(
+                    cameraDistance=2.2,
+                    cameraYaw=-90.0,
+                    cameraPitch=-25.0,
+                    cameraTargetPosition=state.position_m.tolist(),
+                    physicsClientId=env.client_id,
+                )
 
             trajectory_log.append(
                 (
@@ -347,6 +421,15 @@ def run_trial(
                 state.sim_time_s,
                 (reg.total_s("planner") + reg.total_s("z_profile")) - prev_planner_s,
             )
+            if demo:
+                if m_out.dodge_triggered or m_out.dodge_active:
+                    dodge_latch_until_s = max(
+                        dodge_latch_until_s, state.sim_time_s + _demo_latch_s
+                    )
+                if m_out.teb_ran or m_out.wake_reason is not None:
+                    wake_latch_until_s = max(
+                        wake_latch_until_s, state.sim_time_s + _demo_latch_s
+                    )
 
             if m_out.dodge_triggered:
                 last_cmd = m_out.dodge_cmd
@@ -400,6 +483,8 @@ def run_trial(
                     latest_dets=latest_dets,
                     latest_down_frame=latest_down_frame,
                     sim_time_s=state.sim_time_s,
+                    wake_latch_active=(state.sim_time_s <= wake_latch_until_s),
+                    dodge_latch_active=(state.sim_time_s <= dodge_latch_until_s),
                 )
 
         flight_sim_s = max(env.sim_time, 1e-9)
@@ -569,12 +654,20 @@ def _apply_cli_overrides(cfg: EtipConfig, args: argparse.Namespace) -> EtipConfi
         if args.D is not None
         else cfg.tier2
     )
+    scenario_cfg = cfg.scenario
+    use_2_5d = bool(
+        ("enable_2_5d" in vars(args) and args.enable_2_5d)
+        or ("scenario" in vars(args) and args.scenario == "vertical_corridor")
+    )
+    if use_2_5d:
+        tier2_cfg = replace(tier2_cfg, enable_sz_profile=True, enable_2_5d=True)
+        scenario_cfg = replace(scenario_cfg, enable_2_5d_layout=True)
     dodge_cfg = (
         replace(cfg.dodge, theta_on=float(args.theta_on))
         if args.theta_on is not None
         else cfg.dodge
     )
-    return replace(cfg, sim=sim_cfg, tier2=tier2_cfg, dodge=dodge_cfg)
+    return replace(cfg, sim=sim_cfg, tier2=tier2_cfg, dodge=dodge_cfg, scenario=scenario_cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -608,6 +701,12 @@ def main(argv: list[str] | None = None) -> int:
         "--demo",
         action="store_true",
         help="Enable GUI, trajectory lines, and OpenCV telemetry side window.",
+    )
+    parser.add_argument(
+        "--enable-2-5d",
+        "--25d",
+        action="store_true",
+        help="Enable 2.5D (x, y) + z(s) altitude profile (required for vertical_corridor).",
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML config path.")
     args = parser.parse_args(argv)

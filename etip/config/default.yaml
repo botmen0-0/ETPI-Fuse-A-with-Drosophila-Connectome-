@@ -4,9 +4,9 @@
 sim:
   physics_hz: 240
   ctrl_hz: 48
-  forward_cam_every_n_steps: 2  # 240 Hz / 2 = 120 Hz grayscale looming stream
-  forward_cam_width: 96         # Allowed range: 64..128
-  forward_cam_height: 72        # Allowed range: 48..96
+  forward_cam_every_n_steps: 4  # 240 Hz / 4 = 60 Hz grayscale looming stream
+  forward_cam_width: 120        # Allowed range: 64..160 (120x90 or 160x120 @ 60 Hz)
+  forward_cam_height: 90        # Allowed range: 48..120
   forward_cam_fov_deg: 90.0
   downward_cam_width: 640
   downward_cam_height: 480
@@ -21,8 +21,8 @@ sim:
 drone:
   model: "CF2X"
   radius_m: 0.10
-  safety_margin_m: 0.25
-  max_speed_mps: 3.0
+  safety_margin_m: 0.20
+  max_speed_mps: 1.8
   max_accel_mps2: 4.0
 
 tier1:
@@ -42,7 +42,7 @@ tier2:
   max_nfev: 25
   opt_tol: 1.0e-3
   vertical_clearance_m: 0.35    # Altitude band +/- margin for 2D obstacle projection
-  extra_clearance_m: 0.10       # Extra clearance buffer beyond collision_threshold_m
+  extra_clearance_m: 0.18       # Extra clearance buffer beyond collision_threshold_m
   weight_start: 15.0
   weight_end: 15.0
   weight_obstacle: 12.0
@@ -67,12 +67,12 @@ tier2:
   sz_weight_clearance: 60.0
   sz_weight_vel: 18.0
   sz_weight_accel: 16.0
-  sz_weight_smooth: 2.5
+  sz_weight_smooth: 4.5
 
 dodge:
-  theta_on: 1.30                # Looming reflex trigger threshold (tune via scripts/tune_theta.py)
+  theta_on: 1.42                # Looming reflex trigger threshold (zero-false-trigger in ProposedMode)
   theta_off_ratio: 0.60         # Hysteresis release ratio relative to theta_on
-  offset_m: 0.50                # Lateral/escape dodge offset magnitude
+  offset_m: 0.80                # Lateral/escape dodge offset magnitude
   t_hold_s: 0.30                # Hold duration once reflex triggers
   t_cool_s: 0.50                # Post-dodge cooldown duration
   escalate_ratio: 2.00          # Threshold multiplier for Tier 2 emergency wake escalation
@@ -81,15 +81,26 @@ dodge:
   false_trigger_ang_rate_rps: 0.50
   false_trigger_texture_var: 150.0
   min_override_altitude_m: 0.40 # Floor safety clamp (>= max(collision_threshold, sz_min_altitude))
-  pitch_roll_gate_rps: 0.65     # Body pitch/roll angular rate above which false triggers are gated (0 disables)
+  pitch_roll_gate_rps: 1.35     # Gate takeoff/TEB slalom/2.5D pitch-roll transients (>=1.35 rad/s)
 
 tier3:
   num_sectors: 4                # Radial sectors: left, right, up, down
   highpass_tau_s: 0.05
-  rectify_threshold: 0.02
+  rectify_threshold: 0.06
   blur_kernel_size: 3           # Light Gaussian pre-blur (0 disables, odd >= 3)
-  flow_downsample: 2            # Spatial stride before DIS flow (2 -> 48x36 from 96x72)
+  flow_downsample: 1            # Full-res flow at 60 Hz (no stride downsampling)
   pan_suppression: true         # Subtract mean background flow to suppress camera pan
+  dis_finest_scale: 1           # High-resolution finest DIS scale for 120x90 / 160x120
+  dis_gd_iterations: 3          # Gradient-descent iterations per DIS pyramid level
+  dis_spatial_propagation: true # Spatial flow propagation preserves sharp synthetic & looming margins
+  dis_use_mean_normalization: false # Skip per-patch mean normalization pass for speed
+  pooling_mode: "patch_top_k"   # Localized RF pooling ("mean", "patch_top_k", or "top_fraction")
+  patch_size: 10                # Local patch side length (10x10 px patches on 120x90 -> 12x9 grid)
+  patch_top_k: 2                # Top-k localized patches averaged per cardinal sector
+  top_k_fraction: 0.06          # Top pixel fraction per sector when pooling_mode="top_fraction"
+  min_support_pixels: 6         # Minimum support pixels per sector when pooling_mode="top_fraction"
+  gaussian_weight_sigma_x: 0.45 # Central horizontal Gaussian weight sigma in [-1, 1] (0.0 disables)
+  gaussian_weight_sigma_y: 0.45 # Central vertical Gaussian weight sigma in [-1, 1] (0.0 disables)
 
 sense_teb:
   fov_deg: 120.0
@@ -108,7 +119,7 @@ yolo:
   skip_if_sleep_lt_median: true
   discard_on_checkpoint_wake: false
   conf_threshold: 0.25
-  device: "cpu"
+  device: "cpu"                 # Single-threaded CPU execution (avoids laptop GPU thermal throttling)
   torch_num_threads: 1          # Fixed single-core thread count for reproducible YOLO timing
   cv2_num_threads: 1            # Single-threaded OpenCV thread count for single-core CPU accounting
   max_planner_load: 0.95        # Upper clamp on planner CPU fraction in contention model
@@ -135,8 +146,9 @@ scenario:
   wall_height_m: 2.0
   pillar_half_extent_m: 0.30
   num_pillars: 4
-  dynamic_sphere_radius_m: 0.15
-  warning_distance_m: 3.0
+  dynamic_sphere_radius_m: 0.25
+  warning_distance_m: 4.5
+  dynamic_launch_max_bearing_deg: 35.0  # Keep dynamic launches well inside the 90 deg forward camera FOV
   launch_t_min_s: 1.5
   launch_t_max_s: 3.5
   num_dynamic_threats: 2

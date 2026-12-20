@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pybullet as p
 import ultralytics
@@ -18,6 +19,7 @@ _LOGGER = get_logger("sim.scenarios")
 
 _SIM_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _GROUND_QUAD_OBJ = _SIM_ASSETS_DIR / "ground_quad.obj"
+_SPHERE_TEXTURE_PATH = _SIM_ASSETS_DIR / "sphere_high_contrast.png"
 _ULTRALYTICS_ASSETS_DIR = Path(ultralytics.__file__).resolve().parent / "assets"
 _GROUND_TARGET_TEXTURES = ("bus.jpg", "zidane.jpg")
 _INACTIVE_PARK_POS = (0.0, 0.0, -20.0)
@@ -227,8 +229,9 @@ def _build_dynamic_threats(
             altitude_m=alt,
         )
 
-        # Sample launch azimuth in forward/oblique cone so the sphere enters the FOV.
-        bearing_rad = float(launch_rng.uniform(-0.40 * math.pi, 0.40 * math.pi))
+        # Sample launch azimuth within configured cone so incoming threats enter the forward FOV.
+        max_bearing_rad = math.radians(sc.dynamic_launch_max_bearing_deg)
+        bearing_rad = float(launch_rng.uniform(-max_bearing_rad, max_bearing_rad))
         offset = np.array(
             [
                 sc.warning_distance_m * math.cos(bearing_rad),
@@ -272,23 +275,25 @@ def _build_ground_targets(
     cfg: EtipConfig,
     trial_rng: np.random.Generator,
 ) -> list[GroundTargetSpec]:
-    """Place COCO-detectable textured ground target quads along the corridor floor."""
+    """Place visual-only upright COCO-detectable target panels outside the flight lane."""
     sc = cfg.scenario
     if sc.num_ground_targets <= 0:
         return []
 
-    x_centers = np.linspace(1.5, sc.corridor_length_m - 1.5, sc.num_ground_targets)
+    x_centers = np.linspace(2.5, sc.corridor_length_m - 1.5, sc.num_ground_targets)
+    lateral_base = max(1.05, sc.corridor_half_width_m - 0.5 * sc.wall_thickness_m - 0.54)
     targets: list[GroundTargetSpec] = []
     for idx, base_x in enumerate(_x for _x in x_centers):
         tex_name = _GROUND_TARGET_TEXTURES[idx % len(_GROUND_TARGET_TEXTURES)]
         tex_path = _ULTRALYTICS_ASSETS_DIR / tex_name
         if not tex_path.is_file():
             raise FileNotFoundError(f"Expected ground target texture missing: {tex_path}")
-        y_jitter = float(trial_rng.uniform(-0.35, 0.35))
+        side = 1.0 if idx % 2 == 0 else -1.0
+        y_pos = side * lateral_base + float(trial_rng.uniform(-0.08, 0.08))
         yaw_rad = float(trial_rng.uniform(-0.20, 0.20))
         targets.append(
             GroundTargetSpec(
-                center_xy_m=(float(base_x), y_jitter),
+                center_xy_m=(float(base_x), float(y_pos)),
                 yaw_rad=yaw_rad,
                 texture_path=tex_path,
             )
@@ -463,6 +468,17 @@ class ScenarioWorld:
         return self.true_dynamic_obstacles(sim_time_s)
 
 
+def _ensure_sphere_texture() -> Path:
+    """Create a deterministic high-contrast dark/white striped texture for dynamic spheres."""
+    if not _SPHERE_TEXTURE_PATH.is_file():
+        _SIM_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+        tex = np.full((128, 256, 3), 12, dtype=np.uint8)
+        for col_start in range(0, 256, 64):
+            tex[:, col_start : col_start + 24] = 250
+        cv2.imwrite(str(_SPHERE_TEXTURE_PATH), tex)
+    return _SPHERE_TEXTURE_PATH
+
+
 def spawn_scenario(client_id: int, spec: ScenarioSpec) -> ScenarioWorld:
     """Instantiate static boxes, dynamic threat spheres, and textured ground targets in PyBullet."""
     if not _GROUND_QUAD_OBJ.is_file():
@@ -491,6 +507,11 @@ def spawn_scenario(client_id: int, spec: ScenarioSpec) -> ScenarioWorld:
         static_ids.append(int(body_id))
 
     dynamic_ids: list[int] = []
+    sphere_tex_id: int | None = None
+    if spec.dynamic_spheres:
+        sphere_tex_id = int(
+            p.loadTexture(str(_ensure_sphere_texture()), physicsClientId=client_id)
+        )
     for sphere in spec.dynamic_spheres:
         col_id = p.createCollisionShape(
             p.GEOM_SPHERE,
@@ -500,7 +521,7 @@ def spawn_scenario(client_id: int, spec: ScenarioSpec) -> ScenarioWorld:
         vis_id = p.createVisualShape(
             p.GEOM_SPHERE,
             radius=sphere.radius_m,
-            rgbaColor=[0.95, 0.22, 0.05, 1.0],
+            rgbaColor=[1.0, 1.0, 1.0, 1.0],
             physicsClientId=client_id,
         )
         # Park unlaunched threats safely below the floor until sphere.launch_time_s.
@@ -511,6 +532,14 @@ def spawn_scenario(client_id: int, spec: ScenarioSpec) -> ScenarioWorld:
             basePosition=list(_INACTIVE_PARK_POS),
             physicsClientId=client_id,
         )
+        if sphere_tex_id is not None:
+            p.changeVisualShape(
+                body_id,
+                -1,
+                rgbaColor=[1.0, 1.0, 1.0, 1.0],
+                textureUniqueId=sphere_tex_id,
+                physicsClientId=client_id,
+            )
         dynamic_ids.append(int(body_id))
 
     texture_cache: dict[Path, int] = {}
@@ -522,12 +551,13 @@ def spawn_scenario(client_id: int, spec: ScenarioSpec) -> ScenarioWorld:
             rgbaColor=[1.0, 1.0, 1.0, 1.0],
             physicsClientId=client_id,
         )
-        quat = p.getQuaternionFromEuler([0.0, 0.0, target.yaw_rad])
+        # Rotate 90 deg upright (-pi/2 pitch) standing on the floor and facing -X.
+        quat = p.getQuaternionFromEuler([0.0, -math.pi / 2.0, target.yaw_rad])
         body_id = p.createMultiBody(
             baseMass=0,
             baseCollisionShapeIndex=-1,
             baseVisualShapeIndex=vis_id,
-            basePosition=[target.center_xy_m[0], target.center_xy_m[1], 0.015],
+            basePosition=[target.center_xy_m[0], target.center_xy_m[1], 0.36],
             baseOrientation=quat,
             physicsClientId=client_id,
         )

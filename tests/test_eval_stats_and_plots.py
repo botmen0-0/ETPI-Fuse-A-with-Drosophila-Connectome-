@@ -173,7 +173,23 @@ def test_tables_wilson_ci_and_continuous_mean_std() -> None:
     assert "(10/12)" in str(avoid_df.loc[10.0, "proposed"])
 
     cont_df = build_continuous_summary_table(records)
-    assert list(cont_df.columns) == ["CPU %", "YOLO FPS", "Discard Rate", "RTF", "Wake-ups"]
+    assert list(cont_df.columns) == [
+        "CPU %",
+        "YOLO FPS",
+        "Discard Rate",
+        "RTF",
+        "Wake-ups",
+        "Path Recovery RMSE",
+    ]
+    assert str(cont_df.loc[(5.0, "baseline"), "Path Recovery RMSE"]) == "N/A"
+    prop_rmse_5 = [
+        r.path_recovery_rmse_m
+        for r in records
+        if r.experiment_group == "main" and r.mode == "proposed" and r.speed_mps == 5.0 and r.path_recovery_rmse_m is not None
+    ]
+    assert str(cont_df.loc[(5.0, "proposed"), "Path Recovery RMSE"]) == (
+        f"{float(np.mean(prop_rmse_5)):.3f} +/- {float(np.std(prop_rmse_5, ddof=1)):.3f}"
+    )
     # Verify exact mean +/- std calculation for proposed at 5.0 m/s CPU %
     prop_5 = [r.cpu_percent for r in records if r.experiment_group == "main" and r.mode == "proposed" and r.speed_mps == 5.0]
     expected_mean = float(np.mean(prop_5))
@@ -192,6 +208,10 @@ def test_mcnemar_exact_vs_chi2_and_identical_pairs_safety() -> None:
     res_exact = mcnemar_comparison(few_records, "proposed", "ablation", speed_mps=5.0)
     assert res_exact.test_name == "mcnemar_exact_binomial"
     assert res_exact.discordant_counts == {"n11": 2, "n10": 7, "n01": 0, "n00": 1}
+    assert res_exact.odds_ratio == math.inf
+    assert res_exact.cohens_g == pytest.approx(0.5)
+    assert res_exact.effect_size_name == "cohens_g"
+    assert res_exact.effect_size == pytest.approx(0.5)
     assert res_exact.p_value < 0.05
 
     # 2. Chi-square asymptotic (>= 25 discordant pairs, two-sided)
@@ -205,6 +225,8 @@ def test_mcnemar_exact_vs_chi2_and_identical_pairs_safety() -> None:
     res_chi2 = mcnemar_comparison(many_records, "proposed", "ablation", speed_mps=10.0)
     assert res_chi2.test_name == "mcnemar_chi2_cc"
     assert res_chi2.discordant_counts == {"n11": 2, "n10": 22, "n01": 4, "n00": 4}
+    assert res_chi2.odds_ratio == pytest.approx(22.0 / 4.0)
+    assert res_chi2.cohens_g == pytest.approx((22.0 / 26.0) - 0.5)
     assert res_chi2.p_value < 0.005
 
     # 3. Zero discordant pairs & identical Wilcoxon pairs must NOT crash
@@ -216,12 +238,30 @@ def test_mcnemar_exact_vs_chi2_and_identical_pairs_safety() -> None:
     assert mc_ident.identical_pairs is True
     assert mc_ident.p_value == 1.0
     assert mc_ident.discordant_counts == {"n11": 8, "n10": 0, "n01": 0, "n00": 0}
+    assert mc_ident.odds_ratio == pytest.approx(1.0)
+    assert mc_ident.cohens_g == pytest.approx(0.0)
 
     wil_ident = paired_comparison(ident_records, "cpu_percent", "proposed", "ablation", speed_mps=5.0)
     assert wil_ident.identical_pairs is True
     assert wil_ident.p_value == 1.0
     assert wil_ident.median_diff == 0.0
+    assert wil_ident.rank_biserial_r == pytest.approx(0.0)
+    assert wil_ident.effect_size_name == "rank_biserial_r"
     assert "zero" in wil_ident.note.lower()
+
+    # 4. Strictly ordered Wilcoxon pairs produce rank_biserial_r == -1.0 (or +1.0)
+    ordered_records = []
+    for i in range(6):
+        ordered_records.append(_make_record(mode="proposed", speed_mps=5.0, trial_index=i, collided=False, cpu_percent=2.0 + 0.1 * i))
+        ordered_records.append(_make_record(mode="baseline", speed_mps=5.0, trial_index=i, collided=False, cpu_percent=10.0 + 0.2 * i))
+    wil_ord = paired_comparison(ordered_records, "cpu_percent", "proposed", "baseline", speed_mps=5.0)
+    assert wil_ord.rank_biserial_r == pytest.approx(-1.0)
+    assert wil_ord.effect_size == pytest.approx(-1.0)
+
+    # 5. Empty non-zero observations (all None recovery_rmse) stays safe
+    wil_empty = paired_comparison(ident_records, "path_recovery_rmse_m", "proposed", "ablation", speed_mps=5.0)
+    assert wil_empty.n_pairs == 0
+    assert wil_empty.rank_biserial_r == pytest.approx(0.0)
 
 
 def test_primary_hypotheses_holm_and_exploratory_labels(tmp_path: Path) -> None:
@@ -251,6 +291,9 @@ def test_primary_hypotheses_holm_and_exploratory_labels(tmp_path: Path) -> None:
     assert "Wilson 95% CI" in report_text
     assert "H1" in report_text
     assert "exploratory" in report_text
+    assert "rank_biserial_r" in report_text
+    assert "odds_ratio" in report_text
+    assert "Path Recovery RMSE" in report_text
 
 
 def test_plots_save_png_and_pdf_and_handle_empty_recovery(tmp_path: Path) -> None:

@@ -315,34 +315,55 @@ class TebLocalPlanner:
         normal = np.array([-tangent[1], tangent[0]], dtype=np.float64)
 
         # Evaluate +normal vs -normal perturbation if any reference knot is blocked.
-        def _penalty(cand_pts: np.ndarray) -> float:
+        def _penalty(cand_pts: np.ndarray) -> tuple[float, int]:
             pen = 0.0
+            worst_k = max(1, n_pts // 2)
+            worst_pen = 0.0
             for k in range(1, n_pts - 1):
                 t_k = k * self._cfg.dt_s
                 px, py = float(cand_pts[k, 0]), float(cand_pts[k, 1])
+                knot_pen = 0.0
                 for c in circles:
                     oc = c.pos0_xy + c.vel_xy * t_k
                     d = math.hypot(px - float(oc[0]), py - float(oc[1])) - c.radius_m
                     if d < req_clearance:
-                        pen += req_clearance - d
+                        knot_pen += req_clearance - d
                 for b in boxes:
                     d, _, _ = _box_center_to_surface(px, py, b)
                     if d < req_clearance:
-                        pen += req_clearance - d
-            return pen
+                        knot_pen += req_clearance - d
+                pen += knot_pen
+                if knot_pen > worst_pen:
+                    worst_pen = knot_pen
+                    worst_k = k
+            return pen, worst_k
 
-        base_pen = _penalty(pts)
+        base_pen, worst_k = _penalty(pts)
         if base_pen > 0.0:
-            bump_profile = np.sin(np.linspace(0.0, math.pi, n_pts))[:, None]
+            ks = np.arange(n_pts, dtype=np.float64)
+            global_bump = np.sin(np.linspace(0.0, math.pi, n_pts))[:, None]
+            # Local Gaussian bump avoids colliding downstream knots into distant pillars.
+            taper = np.sin(np.linspace(0.0, math.pi, n_pts))
+            local_bump = (
+                np.exp(-0.5 * ((ks - float(worst_k)) / 1.6) ** 2) * (taper > 0.0)
+            )
+            local_bump[0] = 0.0
+            local_bump[-1] = 0.0
+            max_lb = float(np.max(local_bump))
+            if max_lb > 1e-6:
+                local_bump /= max_lb
+            profiles = (global_bump, local_bump[:, None])
+
             best_pts = pts
             best_pen = base_pen
-            for mag in (0.35, 0.70, 1.10):
-                for sign in (1.0, -1.0):
-                    cand = ref_xy + (sign * mag) * bump_profile * normal[None, :]
-                    p_val = _penalty(cand)
-                    if p_val < best_pen:
-                        best_pen = p_val
-                        best_pts = cand
+            for profile in profiles:
+                for mag in (0.35, 0.70, 1.10):
+                    for sign in (1.0, -1.0):
+                        cand = ref_xy + (sign * mag) * profile * normal[None, :]
+                        p_val, _ = _penalty(cand)
+                        if p_val < best_pen:
+                            best_pen = p_val
+                            best_pts = cand
             pts = best_pts
 
         seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)

@@ -16,7 +16,10 @@ from etip.sim.scenarios import build_scenario, spawn_scenario
 
 def test_scenario_reproducibility_and_2_5d_flag() -> None:
     """Identical (scenario_type, speed, seed) produces identical launch positions and maps."""
+    import math
+
     cfg = load_config()
+    max_bearing_rad = math.radians(cfg.scenario.dynamic_launch_max_bearing_deg)
     for speed in cfg.experiment.speeds_mps:
         spec_a = build_scenario("dynamic_crossing", speed, seed=7, cfg=cfg)
         spec_b = build_scenario("dynamic_crossing", speed, seed=7, cfg=cfg)
@@ -28,6 +31,8 @@ def test_scenario_reproducibility_and_2_5d_flag() -> None:
             assert np.allclose(sa.aim_pos_m, sb.aim_pos_m)
             assert np.allclose(sa.velocity_mps, sb.velocity_mps)
             assert np.linalg.norm(sa.velocity_mps) == pytest.approx(speed)
+            delta = sa.start_pos_m - sa.aim_pos_m
+            assert abs(math.atan2(float(delta[1]), float(delta[0]))) <= max_bearing_rad + 1e-6
 
     # Different seed yields different dynamic launch positions.
     spec_other = build_scenario("dynamic_crossing", 5.0, seed=8, cfg=cfg)
@@ -119,7 +124,7 @@ def test_yolo_detects_downward_ground_target() -> None:
     with EtipSimEnv(cfg) as env:
         env.reset(
             seed=0,
-            initial_xyz=[first_target_xy[0], first_target_xy[1], cfg.sim.flight_altitude_m],
+            initial_xyz=[first_target_xy[0] - 1.0, first_target_xy[1], cfg.sim.flight_altitude_m],
         )
         spawn_scenario(env.client_id, spec)
         down_frame = env.get_downward_frame()

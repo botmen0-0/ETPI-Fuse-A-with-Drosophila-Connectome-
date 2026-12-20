@@ -48,6 +48,7 @@ class Lplc2LoomingDetector:
         self,
         cfg: Tier3Config,
         timing_registry: TimingRegistry | None = None,
+        frame_shape_hw: tuple[int, int] | None = None,
     ) -> None:
         """Initialize DIS optical flow solver, precomputed radial templates, and buffers."""
         self._cfg = cfg
@@ -56,6 +57,10 @@ class Lplc2LoomingDetector:
         )
         cv2.setNumThreads(1)
         self._dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+        self._dis.setFinestScale(int(cfg.dis_finest_scale))
+        self._dis.setGradientDescentIterations(int(cfg.dis_gd_iterations))
+        self._dis.setUseSpatialPropagation(bool(cfg.dis_spatial_propagation))
+        self._dis.setUseMeanNormalization(bool(cfg.dis_use_mean_normalization))
         # Warm up OpenCV DIS internal buffers once during init so frame 1 avoids cold-start lag.
         _dummy = np.zeros((48, 64), dtype=np.uint8)
         self._dis.calc(_dummy, _dummy, None)
@@ -69,10 +74,24 @@ class Lplc2LoomingDetector:
         self._u_rel_f32: np.ndarray | None = None
         self._v_rel_f32: np.ndarray | None = None
         self._proj_f32: np.ndarray | None = None
+        self._tmp_f32: np.ndarray | None = None
         self._rx_f32: np.ndarray | None = None
         self._ry_f32: np.ndarray | None = None
-        self._sector_indices: dict[str, np.ndarray] = {}
+        self._gaussian_mask_f32: np.ndarray | None = None
+        self._sector_id_flat: np.ndarray | None = None
+        self._sector_counts: np.ndarray | None = None
+        self._sector_flat_indices: tuple[np.ndarray, ...] = ()
+        self._patch_ps: int = 1
+        self._patch_h: int = 1
+        self._patch_w: int = 1
+        self._patch_crop_h: int = 1
+        self._patch_crop_w: int = 1
+        self._patch_sector_indices: tuple[np.ndarray, ...] = ()
         self._frame_times_ns: list[int] = []
+        if frame_shape_hw is not None:
+            h, w = int(frame_shape_hw[0]), int(frame_shape_hw[1])
+            stride = max(1, self._cfg.flow_downsample)
+            self._allocate_for_shape(max(1, h // stride), max(1, w // stride))
 
     def reset(self) -> None:
         """Reset previous-frame history and timing telemetry for a new episode."""
@@ -89,6 +108,7 @@ class Lplc2LoomingDetector:
         self._u_rel_f32 = np.empty((height, width), dtype=np.float32)
         self._v_rel_f32 = np.empty((height, width), dtype=np.float32)
         self._proj_f32 = np.empty((height, width), dtype=np.float32)
+        self._tmp_f32 = np.empty((height, width), dtype=np.float32)
 
         yy, xx = np.mgrid[:height, :width].astype(np.float32)
         dx = xx - np.float32((width - 1) * 0.5)
@@ -101,17 +121,65 @@ class Lplc2LoomingDetector:
         self._rx_f32[radius <= 1e-6] = 0.0
         self._ry_f32[radius <= 1e-6] = 0.0
 
+        sigma_x = float(self._cfg.gaussian_weight_sigma_x)
+        sigma_y = float(self._cfg.gaussian_weight_sigma_y)
+        exponent = np.zeros((height, width), dtype=np.float32)
+        has_gaussian = False
+        if sigma_x > 0.0 and width > 1:
+            x_norm = dx / np.float32((width - 1) * 0.5)
+            exponent += np.float32(-0.5 / (sigma_x * sigma_x)) * (x_norm * x_norm)
+            has_gaussian = True
+        if sigma_y > 0.0 and height > 1:
+            y_norm = dy / np.float32((height - 1) * 0.5)
+            exponent += np.float32(-0.5 / (sigma_y * sigma_y)) * (y_norm * y_norm)
+            has_gaussian = True
+        self._gaussian_mask_f32 = np.exp(exponent).astype(np.float32) if has_gaussian else None
+
         norm_x = np.abs(dx) / np.float32(width)
         norm_y = np.abs(dy) / np.float32(height)
-        masks = {
-            "left": (dx < 0.0) & (norm_x >= norm_y),
-            "right": (dx > 0.0) & (norm_x >= norm_y),
-            "up": (dy < 0.0) & (norm_y > norm_x),
-            "down": (dy > 0.0) & (norm_y > norm_x),
-        }
-        self._sector_indices = {
-            name: np.flatnonzero(mask.ravel()) for name, mask in masks.items()
-        }
+        masks = (
+            (dx < 0.0) & (norm_x >= norm_y),
+            (dx > 0.0) & (norm_x >= norm_y),
+            (dy < 0.0) & (norm_y > norm_x),
+            (dy > 0.0) & (norm_y > norm_x),
+        )
+        sector_ids = np.full(height * width, len(SECTOR_NAMES), dtype=np.intp)
+        counts = np.ones(len(SECTOR_NAMES), dtype=np.float64)
+        flat_indices: list[np.ndarray] = []
+        for idx, mask in enumerate(masks):
+            flat_mask = mask.ravel()
+            sector_ids[flat_mask] = idx
+            counts[idx] = float(max(1, int(np.count_nonzero(flat_mask))))
+            flat_indices.append(np.flatnonzero(flat_mask))
+        self._sector_id_flat = sector_ids
+        self._sector_counts = counts
+        self._sector_flat_indices = tuple(flat_indices)
+
+        ps = max(1, min(int(self._cfg.patch_size), height, width))
+        ph = max(1, height // ps)
+        pw = max(1, width // ps)
+        self._patch_ps = ps
+        self._patch_h = ph
+        self._patch_w = pw
+        self._patch_crop_h = ph * ps
+        self._patch_crop_w = pw * ps
+
+        py_centers = (ps * 0.5 - 0.5) + ps * np.arange(ph, dtype=np.float32)
+        px_centers = (ps * 0.5 - 0.5) + ps * np.arange(pw, dtype=np.float32)
+        p_yy, p_xx = np.meshgrid(py_centers, px_centers, indexing="ij")
+        p_dx = p_xx - np.float32((width - 1) * 0.5)
+        p_dy = p_yy - np.float32((height - 1) * 0.5)
+        p_nx = np.abs(p_dx) / np.float32(width)
+        p_ny = np.abs(p_dy) / np.float32(height)
+        p_masks = (
+            (p_dx < 0.0) & (p_nx >= p_ny),
+            (p_dx > 0.0) & (p_nx >= p_ny),
+            (p_dy < 0.0) & (p_ny > p_nx),
+            (p_dy > 0.0) & (p_ny > p_nx),
+        )
+        self._patch_sector_indices = tuple(
+            np.flatnonzero(pm.ravel()) for pm in p_masks
+        )
         self._has_prev = False
 
     def _preprocess(self, frame: np.ndarray) -> None:
@@ -149,9 +217,6 @@ class Lplc2LoomingDetector:
         else:
             np.copyto(self._curr_u8, gray_u8)
 
-        # Maintain float32 preprocessed copy for normalized intensity inspection/filtering.
-        np.multiply(self._curr_u8, np.float32(1.0 / 255.0), out=self._curr_f32)
-
     def latency_summary_ms(self) -> dict[str, float]:
         """Return count, mean, and p99 per-frame execution time in milliseconds."""
         if not self._frame_times_ns:
@@ -175,8 +240,11 @@ class Lplc2LoomingDetector:
                 and self._u_rel_f32 is not None
                 and self._v_rel_f32 is not None
                 and self._proj_f32 is not None
+                and self._tmp_f32 is not None
                 and self._rx_f32 is not None
                 and self._ry_f32 is not None
+                and self._sector_id_flat is not None
+                and self._sector_counts is not None
             )
 
             if not self._has_prev:
@@ -198,26 +266,26 @@ class Lplc2LoomingDetector:
                 v = self._flow_f32[..., 1]
 
                 if self._cfg.pan_suppression:
-                    mean_u = np.float32(np.mean(u))
-                    mean_v = np.float32(np.mean(v))
-                    np.subtract(u, mean_u, out=self._u_rel_f32)
-                    np.subtract(v, mean_v, out=self._v_rel_f32)
+                    # Median global flow rejects one-sided flat-surface DIS outliers.
+                    pan_u = np.float32(np.median(u))
+                    pan_v = np.float32(np.median(v))
+                    np.subtract(u, pan_u, out=self._u_rel_f32)
+                    np.subtract(v, pan_v, out=self._v_rel_f32)
                 else:
                     np.copyto(self._u_rel_f32, u)
                     np.copyto(self._v_rel_f32, v)
 
                 # Radial outward projection: (u_rel * rx + v_rel * ry), clipped >= 0.
                 np.multiply(self._u_rel_f32, self._rx_f32, out=self._proj_f32)
-                self._proj_f32 += self._v_rel_f32 * self._ry_f32
+                np.multiply(self._v_rel_f32, self._ry_f32, out=self._tmp_f32)
+                self._proj_f32 += self._tmp_f32
                 if self._cfg.rectify_threshold > 0.0:
                     self._proj_f32 -= np.float32(self._cfg.rectify_threshold)
                 np.maximum(self._proj_f32, np.float32(0.0), out=self._proj_f32)
+                if self._gaussian_mask_f32 is not None:
+                    self._proj_f32 *= self._gaussian_mask_f32
 
-                flat_proj = self._proj_f32.ravel()
-                sector_scores: dict[str, float] = {}
-                for name in SECTOR_NAMES:
-                    idx = self._sector_indices[name]
-                    sector_scores[name] = float(np.mean(flat_proj[idx])) if idx.size > 0 else 0.0
+                sector_scores = self._pool_sector_scores()
 
                 strongest_sector = max(SECTOR_NAMES, key=lambda s: sector_scores[s])
                 max_score = sector_scores[strongest_sector]
@@ -232,3 +300,53 @@ class Lplc2LoomingDetector:
 
         self._frame_times_ns.append(time.perf_counter_ns() - t0_ns)
         return result
+
+    def _pool_sector_scores(self) -> dict[str, float]:
+        """Aggregate positive outward radial expansion per sector using configured RF pooling."""
+        assert self._proj_f32 is not None and self._sector_id_flat is not None
+        assert self._sector_counts is not None
+
+        mode = self._cfg.pooling_mode
+        if mode == "mean":
+            sums = np.bincount(
+                self._sector_id_flat,
+                weights=self._proj_f32.ravel(),
+                minlength=len(SECTOR_NAMES) + 1,
+            )
+            return {
+                name: float(sums[idx] / self._sector_counts[idx])
+                for idx, name in enumerate(SECTOR_NAMES)
+            }
+
+        if mode == "top_fraction":
+            flat_proj = self._proj_f32.ravel()
+            frac = self._cfg.top_k_fraction
+            min_sup = self._cfg.min_support_pixels
+            scores: dict[str, float] = {}
+            for idx, name in enumerate(SECTOR_NAMES):
+                s_idx = self._sector_flat_indices[idx]
+                if s_idx.size == 0:
+                    scores[name] = 0.0
+                    continue
+                vals = flat_proj[s_idx]
+                k = min(vals.size, max(min_sup, int(vals.size * frac)))
+                scores[name] = float(np.mean(np.partition(vals, vals.size - k)[-k:]))
+            return scores
+
+        # Default "patch_top_k": coarse sub-grid of (patch_size x patch_size) localized patches.
+        ps = self._patch_ps
+        ph = self._patch_h
+        pw = self._patch_w
+        cropped = self._proj_f32[: self._patch_crop_h, : self._patch_crop_w]
+        block_means = cropped.reshape(ph, ps, pw, ps).mean(axis=(1, 3)).ravel()
+        top_k = self._cfg.patch_top_k
+        scores = {}
+        for idx, name in enumerate(SECTOR_NAMES):
+            p_idx = self._patch_sector_indices[idx]
+            if p_idx.size == 0:
+                scores[name] = 0.0
+                continue
+            vals = block_means[p_idx]
+            k = min(top_k, vals.size)
+            scores[name] = float(np.mean(np.partition(vals, vals.size - k)[-k:]))
+        return scores

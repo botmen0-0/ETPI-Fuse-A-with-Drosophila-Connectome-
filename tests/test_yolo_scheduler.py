@@ -216,3 +216,19 @@ def test_frozen_calibration_and_default_decoupled_anchor() -> None:
     assert sched._latency_model.frozen_median_s == pytest.approx(calibrated)
     sched._latency_model.record_measurement(1.234)
     assert sched._latency_model.median_s() == pytest.approx(calibrated)
+
+
+def test_yolo_device_auto_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """yolo.device='auto' resolves to 'cuda:0' when CUDA is available and 'cpu' otherwise."""
+    import torch
+
+    from etip.scheduler.yolo_scheduler import resolve_yolo_device
+
+    assert resolve_yolo_device("cpu") == "cpu"
+    assert resolve_yolo_device("cuda:0") == "cuda:0"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert resolve_yolo_device("auto") == "cuda:0"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_yolo_device("auto") == "cpu"

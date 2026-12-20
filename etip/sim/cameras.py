@@ -14,7 +14,8 @@ from etip.config.settings import SimConfig
 _FORWARD_OFFSET_BODY_M = np.array([0.06, 0.0, 0.02], dtype=np.float64)
 _DOWNWARD_OFFSET_WORLD_M = np.array([0.0, 0.0, -0.02], dtype=np.float64)
 _FORWARD_LOOK_DIST_M = 4.0
-_DOWNWARD_LOOK_DIST_M = 10.0
+_DOWNWARD_LOOK_AHEAD_M = 2.0
+_DOWNWARD_LOOK_DROP_M = 1.4
 _CAM_NEAR_M = 0.05
 _CAM_FAR_M = 30.0
 
@@ -110,10 +111,10 @@ class ForwardGrayCamera(_BasePyBulletCamera):
 
 
 class DownwardRgbCamera(_BasePyBulletCamera):
-    """Downward-facing 640x480 RGB camera pointing straight down for YOLO payload."""
+    """Oblique forward-downward (~35 deg pitch) 640x480 RGB camera for YOLO payload."""
 
     def __init__(self, sim_cfg: SimConfig) -> None:
-        """Configure downward RGB camera dimensions."""
+        """Configure oblique downward RGB camera dimensions."""
         super().__init__(
             width=sim_cfg.downward_cam_width,
             height=sim_cfg.downward_cam_height,
@@ -126,9 +127,16 @@ class DownwardRgbCamera(_BasePyBulletCamera):
         position_m: np.ndarray,
         rpy_rad: np.ndarray,
     ) -> np.ndarray:
-        """Render a single uint8 RGB frame of shape (480, 640, 3) pointing straight down."""
+        """Render a single uint8 RGB frame of shape (480, 640, 3) aimed ~35 deg down along heading."""
         yaw = float(rpy_rad[2])
         eye = position_m + _DOWNWARD_OFFSET_WORLD_M
-        target = position_m + np.array([0.0, 0.0, -_DOWNWARD_LOOK_DIST_M], dtype=np.float64)
-        up_vec = [math.cos(yaw), math.sin(yaw), 0.0]
+        target = eye + np.array(
+            [
+                _DOWNWARD_LOOK_AHEAD_M * math.cos(yaw),
+                _DOWNWARD_LOOK_AHEAD_M * math.sin(yaw),
+                -_DOWNWARD_LOOK_DROP_M,
+            ],
+            dtype=np.float64,
+        )
+        up_vec = [0.0, 0.0, 1.0]
         return self._render_rgb(client_id=client_id, eye_m=eye, target_m=target, up_vec=up_vec)

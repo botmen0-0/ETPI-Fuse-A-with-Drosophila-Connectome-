@@ -28,17 +28,23 @@ from etip.utils.logging_config import configure_logging_from_config, get_logger
 from etip.utils.timing import TimingRegistry
 
 _DEFAULT_CANDIDATES: tuple[float, ...] = (
+    0.25,
+    0.30,
+    0.35,
+    0.40,
+    0.45,
     0.50,
+    0.55,
+    0.60,
+    0.75,
+    0.85,
+    0.90,
+    0.95,
     1.00,
-    1.25,
-    1.50,
-    1.75,
+    1.10,
+    1.30,
+    1.60,
     2.00,
-    2.50,
-    3.00,
-    3.50,
-    4.00,
-    5.00,
 )
 
 
@@ -82,7 +88,7 @@ def _capture_episode_frames(
     detector: Lplc2LoomingDetector,
 ) -> _RecordedRun:
     """Simulate one corridor flight and record 120 Hz looming outputs and drone poses."""
-    nominal_speed = min(1.5, cfg.drone.max_speed_mps)
+    nominal_speed = min(1.8, cfg.drone.max_speed_mps)
     spec = build_scenario(
         scenario_type=scenario,
         speed_mps=speed_mps,
@@ -330,7 +336,7 @@ def tune_theta_on(
                     scenario="dynamic_crossing",
                     speed_mps=spd,
                     seed=seed,
-                    duration_s=5.2,
+                    duration_s=5.5,
                     detector=threat_det,
                 )
             )

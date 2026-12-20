@@ -72,12 +72,24 @@ class YoloJobResult:
         return len(self.detections)
 
 
+def resolve_yolo_device(device_spec: str) -> str:
+    """Resolve ``yolo.device`` ('auto', 'cpu', 'cuda', 'cuda:<idx>') to an active device."""
+    spec = device_spec.strip().lower()
+    if spec == "auto":
+        import torch
+
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    return spec
+
+
 class _UltralyticsYoloRunner:
     """Lazy loader and inference wrapper for Ultralytics YOLOv8n."""
 
     def __init__(self, cfg: YoloConfig) -> None:
         self._cfg = cfg
         self._model = None
+        self.resolved_device = resolve_yolo_device(cfg.device)
+        self._warmed_up = False
 
     def _ensure_loaded(self) -> None:
         if self._model is not None:
@@ -87,7 +99,17 @@ class _UltralyticsYoloRunner:
 
         torch.set_num_threads(self._cfg.torch_num_threads)
         cv2.setNumThreads(self._cfg.cv2_num_threads)
+        self.resolved_device = resolve_yolo_device(self._cfg.device)
         self._model = YOLO(self._cfg.model_name)
+        if not self._warmed_up:
+            dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+            self._model.predict(
+                source=dummy,
+                conf=self._cfg.conf_threshold,
+                device=self.resolved_device,
+                verbose=False,
+            )
+            self._warmed_up = True
 
     def warmup(self, sample_frame: np.ndarray) -> None:
         """Load weights and run one untimed warmup pass before trial timing begins."""
@@ -96,9 +118,10 @@ class _UltralyticsYoloRunner:
         self._model.predict(
             source=sample_frame,
             conf=self._cfg.conf_threshold,
-            device=self._cfg.device,
+            device=self.resolved_device,
             verbose=False,
         )
+        self._warmed_up = True
 
     def __call__(self, rgb_frame: np.ndarray) -> tuple[YoloDetection, ...]:
         self._ensure_loaded()
@@ -106,7 +129,7 @@ class _UltralyticsYoloRunner:
         results = self._model.predict(
             source=rgb_frame,
             conf=self._cfg.conf_threshold,
-            device=self._cfg.device,
+            device=self.resolved_device,
             verbose=False,
         )
         if not results or results[0].boxes is None:
@@ -192,6 +215,12 @@ class YoloScheduler:
         self._compute_times_s: list[float] = []
         self._sim_latencies_s: list[float] = []
         self._delivered_records: list[YoloDeliveryRecord] = []
+
+    @property
+    def resolved_device(self) -> str:
+        """Return the resolved inference device ('cuda:0' or 'cpu')."""
+        dev = getattr(self._model_fn, "resolved_device", None)
+        return str(dev) if dev is not None else resolve_yolo_device(self._cfg.device)
 
     @property
     def is_pending(self) -> bool:
